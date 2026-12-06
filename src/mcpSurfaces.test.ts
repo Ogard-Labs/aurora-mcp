@@ -8,6 +8,11 @@ import {
   completeAuroraArgument,
   getAuroraPrompt,
   getAuroraPromptDefinitions,
+  getAuroraResources,
+  getAuroraResourceTemplates,
+  getCreateInteractiveToolPrompt,
+  getCreateVisualArtifactPrompt,
+  getCreateVisualDeckPrompt,
   getCustomDatabaseDesignPrompt,
   getObsidianImportPrompt,
   getResumeProjectPrompt,
@@ -177,9 +182,159 @@ test('template instantiation prompt resolves one suggested template before an ap
 test('prompt catalog and dispatcher expose all guided workflows', () => {
   assert.deepEqual(getAuroraPromptDefinitions().map((prompt) => prompt.name), [
     'resume_project', 'custom_database_design', 'template_instantiation', 'obsidian_import',
+    'create-visual-artifact', 'create-interactive-tool', 'create-visual-deck',
   ])
   assert.equal(getAuroraPrompt('custom_database_design', { workspace_id: 'workspace-1' }).messages.length, 1)
+  assert.equal(getAuroraPrompt('create-visual-artifact', { workspace_id: 'workspace-1', topic: 'Launch KPI card' }).messages.length, 1)
+  assert.equal(getAuroraPrompt('create-interactive-tool', { workspace_id: 'workspace-1', goal: 'Pricing calculator' }).messages.length, 1)
+  assert.equal(getAuroraPrompt('create-visual-deck', { workspace_id: 'workspace-1', topic: 'Q3 roadmap' }).messages.length, 1)
   assert.throws(() => getAuroraPrompt('missing', {}), /Unknown Aurora prompt/)
+})
+
+test('visual craft prompts encode tokens, zero-egress sandbox, E2EE refusal, and approval rules', () => {
+  const staticPrompt = getCreateVisualArtifactPrompt({
+    workspace_id: 'workspace-1',
+    topic: 'Product launch overview',
+    kind: 'infographic',
+    theme_mode: 'fixed',
+  })
+  const staticText = staticPrompt.messages[0]?.content.type === 'text' ? staticPrompt.messages[0].content.text : ''
+  assert.match(staticText, /static-design/)
+  assert.match(staticText, /--content-bg/)
+  assert.match(staticText, /zero external network URLs/i)
+  assert.match(staticText, /aurora:\/\/guides\/artifacts/)
+  assert.match(staticText, /get_artifact_capabilities/)
+  assert.match(staticText, /explicit user approval/i)
+  assert.match(staticText, /theme_mode "fixed"/)
+
+  const interactivePrompt = getCreateInteractiveToolPrompt({
+    workspace_alias: 'henrik-pkm',
+    goal: 'ROI calculator',
+    theme_mode: 'aurora',
+  })
+  const interactiveText = interactivePrompt.messages[0]?.content.type === 'text' ? interactivePrompt.messages[0].content.text : ''
+  assert.match(interactiveText, /running-design/)
+  assert.match(interactiveText, /window\.aurora\.saveState/)
+  assert.match(interactiveText, /AuroraCharts/)
+  assert.match(interactiveText, /64 KiB/)
+  assert.match(interactiveText, /explicit user approval/i)
+
+  const deckPrompt = getCreateVisualDeckPrompt({
+    workspace_id: 'workspace-1',
+    topic: 'Q3 Strategy',
+    theme: 'midnight',
+  })
+  const deckText = deckPrompt.messages[0]?.content.type === 'text' ? deckPrompt.messages[0].content.text : ''
+  assert.match(deckText, /create_presentation/)
+  assert.match(deckText, /kpi-grid/)
+  assert.match(deckText, /custom-html/)
+  assert.match(deckText, /theme "midnight"/)
+  assert.match(deckText, /explicit user approval/i)
+
+  assert.throws(
+    () => getCreateVisualArtifactPrompt({ workspace_id: 'workspace-1', topic: 'Test', theme_mode: 'neon' }),
+    /theme_mode must be one of/,
+  )
+  assert.throws(
+    () => getCreateInteractiveToolPrompt({ workspace_id: 'workspace-1', goal: 'Test', theme_mode: 'neon' }),
+    /theme_mode must be one of/,
+  )
+  assert.throws(
+    () => getCreateVisualDeckPrompt({ workspace_id: 'workspace-1', topic: 'Test', theme: 'vaporwave' }),
+    /theme must be one of/,
+  )
+})
+
+test('visual prompt and artifacts guide completions suggest theme_mode, theme, and workspaceId', async () => {
+  const themeMode = await completeAuroraArgument({
+    ref: { type: 'ref/prompt', name: 'create-visual-artifact' },
+    argument: { name: 'theme_mode', value: 'fi' },
+  }, context)
+  assert.deepEqual(themeMode.completion, { values: ['fixed'], total: 1, hasMore: false })
+
+  const deckTheme = await completeAuroraArgument({
+    ref: { type: 'ref/prompt', name: 'create-visual-deck' },
+    argument: { name: 'theme', value: 'mid' },
+  }, context)
+  assert.deepEqual(deckTheme.completion, { values: ['midnight'], total: 1, hasMore: false })
+
+  const guideWorkspace = await completeAuroraArgument({
+    ref: { type: 'ref/resource', uri: 'aurora://workspaces/{workspaceId}/guides/artifacts' },
+    argument: { name: 'workspaceId', value: 'work' },
+  }, context)
+  assert.deepEqual(guideWorkspace.completion, { values: ['workspace-1'], total: 1, hasMore: false })
+})
+
+test('artifacts guide resources serve the visual craft guide and enrich with live workspace capabilities', async () => {
+  assert.deepEqual(getAuroraResources().map((resource) => resource.uri), ['aurora://guides/artifacts'])
+  assert.ok(getAuroraResourceTemplates().some((template) => template.uriTemplate === 'aurora://workspaces/{workspaceId}/guides/artifacts'))
+
+  await withApi((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    response.setHeader('content-type', 'application/json')
+    if (url.pathname === '/api/mcp/workspaces/workspace-1/import-capabilities') {
+      response.end(JSON.stringify({
+        workspaceId: 'workspace-1',
+        role: 'owner',
+        scopes: ['read:objects', 'write:objects', 'write:content'],
+        e2ee: { enabled: true, importBlocked: true, reason: 'Workspace encryption is active.' },
+        upload: { maxBytes: 67108864, mimePolicy: null, limitBytes: 1000, usedBytes: 0, remainingBytes: 1000 },
+        storage: { available: true, backend: 'server-local' },
+        artifacts: {
+          supported: true,
+          e2eeBlocked: true,
+          tiers: ['static-design', 'running-design'],
+          themeModes: ['aurora', 'fixed'],
+          runtimeLibs: ['charts'],
+          maxFrames: 20,
+          themeTokens: ['--content-bg', '--surface'],
+          presentationLayouts: ['title', 'kpi-grid', 'custom-html'],
+          presentationThemes: ['aurora', 'midnight', 'paper', 'sunset'],
+          assetUriScheme: 'aurora-asset://',
+        },
+      }))
+      return
+    }
+    response.statusCode = 404
+    response.end(JSON.stringify({ code: 'not_found' }))
+  }, async (requests) => {
+    const workspaceGuide = await readAuroraResource('aurora://workspaces/workspace-1/guides/artifacts', context)
+    assert.equal(workspaceGuide.contents[0]?.mimeType, 'text/markdown')
+    const workspaceText = workspaceGuide.contents[0] && 'text' in workspaceGuide.contents[0]
+      ? workspaceGuide.contents[0].text
+      : ''
+    assert.match(workspaceText, /# Aurora Artifacts & Visual Craft Guide/)
+    assert.match(workspaceText, /- Workspace: `workspace-1`/)
+    assert.match(workspaceText, /E2EE plaintext writes blocked: `true`/)
+    assert.match(workspaceText, /Host-bundled offline runtime libraries: `charts`/)
+
+    const globalGuide = await readAuroraResource('aurora://guides/artifacts', context)
+    const globalText = globalGuide.contents[0] && 'text' in globalGuide.contents[0]
+      ? globalGuide.contents[0].text
+      : ''
+    assert.match(globalText, /- Workspace: `workspace-1`/)
+    assert.match(globalText, /aurora-asset:\/\//)
+    assert.equal(requests.length, 2)
+
+    await assert.rejects(
+      () => readAuroraResource('aurora://workspaces/workspace-other/guides/artifacts', context),
+      /available grant/,
+    )
+  })
+})
+
+test('global artifacts guide falls back gracefully when live capabilities cannot be fetched', async () => {
+  await withApi((_request, response) => {
+    response.statusCode = 503
+    response.end(JSON.stringify({ code: 'server_error' }))
+  }, async () => {
+    const guide = await readAuroraResource('aurora://guides/artifacts', context)
+    assert.equal(guide.contents[0]?.mimeType, 'text/markdown')
+    const text = guide.contents[0] && 'text' in guide.contents[0] ? guide.contents[0].text : ''
+    assert.match(text, /# Aurora Artifacts & Visual Craft Guide/)
+    assert.match(text, /--content-bg/)
+    assert.match(text, /Call `get_artifact_capabilities`/)
+  })
 })
 
 test('completion provider suggests projects, object types, recipes, and templates in one granted workspace', async () => {

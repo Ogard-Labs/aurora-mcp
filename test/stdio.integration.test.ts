@@ -236,6 +236,7 @@ test('an external stdio client can list and invoke the MCP coverage tool', async
       'list_object_types', 'get_custom_database_recipes', 'plan_custom_database', 'apply_custom_database_plan',
       'list_templates', 'create_template', 'create_from_template',
       'analyze_obsidian_vault', 'get_obsidian_import_plan', 'import_obsidian_vault', 'get_obsidian_import_status',
+      'get_artifact_capabilities', 'create_artifact', 'update_artifact', 'create_presentation', 'update_presentation', 'create_canvas',
       'restore_object',
     ]) assert(listed.tools.some((tool) => tool.name === name), `missing MCP tool ${name}`)
 
@@ -244,6 +245,9 @@ test('an external stdio client can list and invoke the MCP coverage tool', async
     assert(prompts.prompts.some((prompt) => prompt.name === 'custom_database_design'))
     assert(prompts.prompts.some((prompt) => prompt.name === 'template_instantiation'))
     assert(prompts.prompts.some((prompt) => prompt.name === 'obsidian_import'))
+    assert(prompts.prompts.some((prompt) => prompt.name === 'create-visual-artifact'))
+    assert(prompts.prompts.some((prompt) => prompt.name === 'create-interactive-tool'))
+    assert(prompts.prompts.some((prompt) => prompt.name === 'create-visual-deck'))
     const workspaceCompletion = await client.complete({
       ref: { type: 'ref/prompt', name: 'resume_project' },
       argument: { name: 'workspace_id', value: 'workspace' },
@@ -256,9 +260,14 @@ test('an external stdio client can list and invoke the MCP coverage tool', async
     assert.equal(prompt.messages[0]?.content.type, 'text')
     assert.match(prompt.messages[0]?.content.type === 'text' ? prompt.messages[0].content.text : '', /get_project_context/)
 
+    const resources = await client.listResources()
+    assert(resources.resources.some((resource) => resource.uri === 'aurora://guides/artifacts'))
     const templates = await client.listResourceTemplates()
     assert(templates.resourceTemplates.some((template) => (
       template.uriTemplate === 'aurora://workspaces/{workspaceId}/projects/{projectId}/context'
+    )))
+    assert(templates.resourceTemplates.some((template) => (
+      template.uriTemplate === 'aurora://workspaces/{workspaceId}/guides/artifacts'
     )))
     const resource = await client.readResource({
       uri: `aurora://workspaces/${workspaceId}/projects/project-test/context`,

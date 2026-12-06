@@ -44,6 +44,7 @@ import {
   listAuroraTemplates,
   createAuroraTemplate,
   createAuroraObjectFromTemplate,
+  getAuroraImportCapabilities,
 } from './auroraClient.js'
 import type {
   AuroraObjectRecord,
@@ -81,7 +82,24 @@ import type { McpCanvasReadResult, McpWeekPlan } from './planningTools.js'
 import { getMcpToolCoverageAudit, getMcpWorkflowRecipes } from './toolCatalog.js'
 import type { McpToolCoverageAudit, McpWorkflowRecipe } from './toolCatalog.js'
 import { readBoundedInteger, readWorkspaceSelector } from './input.js'
-import { TASK_PROPERTY_KEYS } from './auroraContract.js'
+import {
+  ARTIFACT_RUNTIME_LIBS,
+  ARTIFACT_THEME_MODES,
+  ARTIFACT_THEME_TOKENS,
+  ARTIFACT_TIERS,
+  AURORA_ASSET_URI_SCHEME,
+  MAX_ARTIFACT_FRAMES,
+  PRESENTATION_LAYOUTS,
+  PRESENTATION_THEMES,
+  TASK_PROPERTY_KEYS,
+} from './auroraContract.js'
+import {
+  applyArtifactPatch,
+  applyPresentationOperations,
+  buildArtifactContent,
+  buildCanvasContent,
+  buildPresentationContent,
+} from './visualAuthoring.js'
 import { ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
 import { getProjectContext, listProjectChanges } from './projectContext.js'
@@ -215,6 +233,61 @@ export type ToolResult =
       }
     }
   | { type: 'canvas'; canvas: McpCanvasReadResult }
+  | {
+      type: 'canvas_created'
+      id: string
+      title: string
+      card_ids: string[]
+      edge_ids: string[]
+      frame_ids: string[]
+    }
+  | {
+      type: 'artifact_capabilities'
+      workspaceId: string
+      supported: boolean
+      e2eeBlocked: boolean
+      tiers: string[]
+      themeModes: string[]
+      runtimeLibs: string[]
+      maxFrames: number
+      themeTokens: string[]
+      presentationLayouts: string[]
+      presentationThemes: string[]
+      assetUriScheme: string
+      scopes: string[]
+    }
+  | {
+      type: 'artifact_created'
+      id: string
+      title: string
+      tier: string
+      kind: string
+      themeMode: string
+      frame_ids: string[]
+    }
+  | {
+      type: 'artifact_updated'
+      id: string
+      title: string
+      tier: string
+      frame_ids: string[]
+      changed_fields: string[]
+    }
+  | {
+      type: 'presentation_created'
+      id: string
+      title: string
+      theme: string
+      slide_ids: string[]
+    }
+  | {
+      type: 'presentation_updated'
+      id: string
+      title: string
+      theme: string
+      slide_ids: string[]
+      applied: string[]
+    }
   | { type: 'scheduled_task_block'; id: string; title: string | null; due_date: string; mode: string }
   | { type: 'members'; members: { id: string; name: string | null; email: string; role: string }[] }
   | { type: 'task_lists'; task_lists: { id: string; name: string }[]; encrypted_lists?: number; note?: string }
@@ -1548,6 +1621,195 @@ async function executeToolCallUnsafe(
 
       // ── Write tools ────────────────────────────────────────────────────
 
+      case 'get_artifact_capabilities': {
+        const capabilities = await getAuroraImportCapabilities(workspaceId)
+        const artifacts = capabilities.artifacts
+        return {
+          type: 'artifact_capabilities',
+          workspaceId: capabilities.workspaceId,
+          supported: artifacts?.supported ?? true,
+          e2eeBlocked: artifacts?.e2eeBlocked ?? capabilities.e2ee.importBlocked,
+          tiers: artifacts?.tiers ?? [...ARTIFACT_TIERS],
+          themeModes: artifacts?.themeModes ?? [...ARTIFACT_THEME_MODES],
+          runtimeLibs: artifacts?.runtimeLibs ?? [...ARTIFACT_RUNTIME_LIBS],
+          maxFrames: artifacts?.maxFrames ?? MAX_ARTIFACT_FRAMES,
+          themeTokens: artifacts?.themeTokens ?? [...ARTIFACT_THEME_TOKENS],
+          presentationLayouts: artifacts?.presentationLayouts ?? [...PRESENTATION_LAYOUTS],
+          presentationThemes: artifacts?.presentationThemes ?? [...PRESENTATION_THEMES],
+          assetUriScheme: artifacts?.assetUriScheme ?? AURORA_ASSET_URI_SCHEME,
+          scopes: capabilities.scopes,
+        }
+      }
+
+      case 'create_artifact': {
+        const title = readString(input['title'])
+        if (!title) return invalidInput('Artifact title is required')
+        const content = buildArtifactContent(input)
+        const created = await createObject(workspaceId, 'artifact', title)
+        try {
+          await setContent(created.id, workspaceId, content as unknown as Record<string, unknown>)
+        } catch (error) {
+          await deleteObject(created.id, workspaceId).catch(() => undefined)
+          throw error
+        }
+        return {
+          type: 'artifact_created',
+          id: created.id,
+          title: created.title ?? title,
+          tier: content.tier,
+          kind: content.kind,
+          themeMode: content.themeMode,
+          frame_ids: content.frames.map((frame) => frame.id),
+        }
+      }
+
+      case 'update_artifact': {
+        const id = readString(input['id'])
+        if (!id) return invalidInput('Artifact object ID is required')
+        let newTitle: string | undefined
+        if (Object.hasOwn(input, 'title')) {
+          const parsedTitle = readString(input['title'])
+          if (!parsedTitle) return invalidInput('title must be a non-empty string')
+          newTitle = parsedTitle
+        }
+
+        const expectedUpdatedAt = readExpectedUpdatedAt(input)
+        if (isErrorResult(expectedUpdatedAt)) return expectedUpdatedAt
+
+        const obj = await getObject(id, workspaceId)
+        if (!obj) return notFound(`Object ${id} not found in this workspace`)
+        if (obj.type !== 'artifact') return invalidInput(`${id} is not an artifact`)
+        if (await getObjectE2eeStatus(id, workspaceId)) {
+          return invalidInput('Object content is end-to-end encrypted and cannot be modified by the MCP server')
+        }
+
+        const contentRow = expectedUpdatedAt !== undefined ? await readContentRow(id, workspaceId) : undefined
+        const existingContent = await getContentJson(id, workspaceId)
+        if (!existingContent) return invalidInput(`Artifact ${id} has no readable content to patch`)
+
+        const { content: nextContent, changedFields } = applyArtifactPatch(existingContent, input)
+        if (!changedFields.length && newTitle === undefined) {
+          return { type: 'no_op', message: 'No artifact fields were provided to update.' }
+        }
+
+        const guarded = expectedUpdatedAt !== undefined ? await assertObjectRevision(id, workspaceId, expectedUpdatedAt) : undefined
+        const allChanged: string[] = []
+        const steps: Array<{ fields: string[]; write: () => Promise<void> }> = []
+        if (newTitle !== undefined) {
+          const titleToWrite = newTitle
+          allChanged.push('title')
+          steps.push({
+            fields: ['title'],
+            write: () => updateObjectTitle(id, titleToWrite, workspaceId, guarded ? { expectedObjectUpdatedAt: guarded.objectUpdatedAt } : {}),
+          })
+        }
+        if (changedFields.length > 0) {
+          allChanged.push(...changedFields)
+          steps.push({
+            fields: changedFields,
+            write: () => setContent(id, workspaceId, nextContent as unknown as Record<string, unknown>, contentRow === undefined ? {} : { expectedContent: contentRow }),
+          })
+        }
+        await runEditSteps(id, workspaceId, steps)
+        return {
+          type: 'artifact_updated',
+          id,
+          title: newTitle ?? obj.title ?? '',
+          tier: nextContent.tier,
+          frame_ids: nextContent.frames.map((frame) => frame.id),
+          changed_fields: allChanged,
+        }
+      }
+
+      case 'create_presentation': {
+        const title = readString(input['title'])
+        if (!title) return invalidInput('Presentation title is required')
+        const content = buildPresentationContent(input)
+        const created = await createObject(workspaceId, 'presentation', title)
+        try {
+          await setContent(created.id, workspaceId, content as unknown as Record<string, unknown>)
+        } catch (error) {
+          await deleteObject(created.id, workspaceId).catch(() => undefined)
+          throw error
+        }
+        return {
+          type: 'presentation_created',
+          id: created.id,
+          title: created.title ?? title,
+          theme: content.theme,
+          slide_ids: content.slides.map((slide) => slide.id),
+        }
+      }
+
+      case 'update_presentation': {
+        const id = readString(input['id'])
+        if (!id) return invalidInput('Presentation object ID is required')
+        let newTitle: string | undefined
+        if (Object.hasOwn(input, 'title')) {
+          const parsedTitle = readString(input['title'])
+          if (!parsedTitle) return invalidInput('title must be a non-empty string')
+          newTitle = parsedTitle
+        }
+
+        const expectedUpdatedAt = readExpectedUpdatedAt(input)
+        if (isErrorResult(expectedUpdatedAt)) return expectedUpdatedAt
+
+        const obj = await getObject(id, workspaceId)
+        if (!obj) return notFound(`Object ${id} not found in this workspace`)
+        if (obj.type !== 'presentation') return invalidInput(`${id} is not a presentation`)
+        if (await getObjectE2eeStatus(id, workspaceId)) {
+          return invalidInput('Object content is end-to-end encrypted and cannot be modified by the MCP server')
+        }
+
+        const contentRow = expectedUpdatedAt !== undefined ? await readContentRow(id, workspaceId) : undefined
+        const existingContent = await getContentJson(id, workspaceId) ?? { type: 'presentation', theme: 'aurora', slides: [] }
+        const { content: nextContent, applied } = applyPresentationOperations(existingContent, input['operations'])
+
+        const guarded = expectedUpdatedAt !== undefined ? await assertObjectRevision(id, workspaceId, expectedUpdatedAt) : undefined
+        const steps: Array<{ fields: string[]; write: () => Promise<void> }> = []
+        if (newTitle !== undefined) {
+          const titleToWrite = newTitle
+          steps.push({
+            fields: ['title'],
+            write: () => updateObjectTitle(id, titleToWrite, workspaceId, guarded ? { expectedObjectUpdatedAt: guarded.objectUpdatedAt } : {}),
+          })
+        }
+        steps.push({
+          fields: ['slides'],
+          write: () => setContent(id, workspaceId, nextContent as unknown as Record<string, unknown>, contentRow === undefined ? {} : { expectedContent: contentRow }),
+        })
+        await runEditSteps(id, workspaceId, steps)
+        return {
+          type: 'presentation_updated',
+          id,
+          title: newTitle ?? obj.title ?? '',
+          theme: nextContent.theme,
+          slide_ids: nextContent.slides.map((slide) => slide.id),
+          applied: newTitle !== undefined ? ['set_title', ...applied] : applied,
+        }
+      }
+
+      case 'create_canvas': {
+        const title = readString(input['title'])
+        if (!title) return invalidInput('Canvas title is required')
+        const content = buildCanvasContent(input)
+        const created = await createObject(workspaceId, 'canvas', title)
+        try {
+          await setContent(created.id, workspaceId, content as unknown as Record<string, unknown>)
+        } catch (error) {
+          await deleteObject(created.id, workspaceId).catch(() => undefined)
+          throw error
+        }
+        return {
+          type: 'canvas_created',
+          id: created.id,
+          title: created.title ?? title,
+          card_ids: content.cards.map((card) => card.id),
+          edge_ids: content.edges.map((edge) => edge.id),
+          frame_ids: content.frames.map((frame) => frame.id),
+        }
+      }
+
       case 'create_object': {
         const type = String(input['type'] ?? 'page')
         if (type === 'task') return invalidInput('Use create_task for tasks')
@@ -2161,6 +2423,25 @@ export function formatToolResult(result: ToolResult): string {
         ...warningLines,
       ].join('\n')
     }
+    case 'canvas_created':
+      return `Canvas created: "${result.title}" (${result.id}) — ${result.card_ids.length} card(s), ${result.edge_ids.length} edge(s), ${result.frame_ids.length} frame(s)`
+    case 'artifact_capabilities':
+      return [
+        `Artifact capabilities for workspace ${result.workspaceId}:`,
+        `- Supported: ${result.supported} · E2EE blocked: ${result.e2eeBlocked}`,
+        `- Tiers: ${result.tiers.join(', ')} (max frames: ${result.maxFrames})`,
+        `- Theme modes: ${result.themeModes.join(', ')} · Runtime libs: ${result.runtimeLibs.join(', ')}`,
+        `- Presentation themes: ${result.presentationThemes.join(', ')} · Layouts (${result.presentationLayouts.length}): ${result.presentationLayouts.join(', ')}`,
+        `- Asset URI scheme: ${result.assetUriScheme}`,
+      ].join('\n')
+    case 'artifact_created':
+      return `Artifact created: "${result.title}" (${result.id}) [${result.tier}, ${result.kind}, theme=${result.themeMode}] — frames: ${result.frame_ids.join(', ')}`
+    case 'artifact_updated':
+      return `Artifact updated: "${result.title}" (${result.id}) [${result.tier}] — changed: ${result.changed_fields.join(', ')} — frames: ${result.frame_ids.join(', ')}`
+    case 'presentation_created':
+      return `Presentation created: "${result.title}" (${result.id}) [theme=${result.theme}] — ${result.slide_ids.length} slide(s): ${result.slide_ids.join(', ')}`
+    case 'presentation_updated':
+      return `Presentation updated: "${result.title}" (${result.id}) [theme=${result.theme}] — applied: ${result.applied.join(', ')} — ${result.slide_ids.length} slide(s)`
     case 'scheduled_task_block':
       return `Scheduled: ${result.title ?? '(Untitled)'} (${result.id}) due ${result.due_date} via ${result.mode}`
     case 'members':

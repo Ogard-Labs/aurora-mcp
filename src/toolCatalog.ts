@@ -1,3 +1,11 @@
+import {
+  ARTIFACT_RUNTIME_LIBS,
+  ARTIFACT_THEME_MODES,
+  ARTIFACT_TIERS,
+  PRESENTATION_LAYOUTS,
+  PRESENTATION_THEMES,
+} from './auroraContract.js'
+
 type JsonSchema = {
   type?: string | string[]
   const?: string
@@ -85,6 +93,12 @@ const TOOL_EFFECTS: Readonly<Record<string, McpToolEffect>> = {
   list_week_plan: 'read',
   schedule_task_block: 'write',
   read_canvas: 'read',
+  create_canvas: 'write',
+  get_artifact_capabilities: 'read',
+  create_artifact: 'write',
+  update_artifact: 'write',
+  create_presentation: 'write',
+  update_presentation: 'write',
   get_project_context: 'read',
   list_project_changes: 'read',
   get_mcp_tool_coverage: 'read',
@@ -798,6 +812,61 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
     mode: stringSchema,
   }, ['id', 'title', 'due_date', 'mode'])],
   read_canvas: [resultSchema('canvas', { canvas: CANVAS_SCHEMA }, ['canvas'])],
+  create_canvas: [resultSchema('canvas_created', {
+    id: stringSchema,
+    title: stringSchema,
+    card_ids: { type: 'array', items: stringSchema },
+    edge_ids: { type: 'array', items: stringSchema },
+    frame_ids: { type: 'array', items: stringSchema },
+  }, ['id', 'title', 'card_ids', 'edge_ids', 'frame_ids'])],
+  get_artifact_capabilities: [resultSchema('artifact_capabilities', {
+    workspaceId: stringSchema,
+    supported: { type: 'boolean' },
+    e2eeBlocked: { type: 'boolean' },
+    tiers: { type: 'array', items: stringSchema },
+    themeModes: { type: 'array', items: stringSchema },
+    runtimeLibs: { type: 'array', items: stringSchema },
+    maxFrames: { type: 'integer', minimum: 1 },
+    themeTokens: { type: 'array', items: stringSchema },
+    presentationLayouts: { type: 'array', items: stringSchema },
+    presentationThemes: { type: 'array', items: stringSchema },
+    assetUriScheme: stringSchema,
+    scopes: { type: 'array', items: stringSchema },
+  }, [
+    'workspaceId', 'supported', 'e2eeBlocked', 'tiers', 'themeModes', 'runtimeLibs',
+    'maxFrames', 'themeTokens', 'presentationLayouts', 'presentationThemes', 'assetUriScheme', 'scopes',
+  ])],
+  create_artifact: [resultSchema('artifact_created', {
+    id: stringSchema,
+    title: stringSchema,
+    tier: { type: 'string', enum: [...ARTIFACT_TIERS] },
+    kind: stringSchema,
+    themeMode: { type: 'string', enum: [...ARTIFACT_THEME_MODES] },
+    frame_ids: { type: 'array', items: stringSchema },
+  }, ['id', 'title', 'tier', 'kind', 'themeMode', 'frame_ids'])],
+  update_artifact: [
+    resultSchema('artifact_updated', {
+      id: stringSchema,
+      title: stringSchema,
+      tier: { type: 'string', enum: [...ARTIFACT_TIERS] },
+      frame_ids: { type: 'array', items: stringSchema },
+      changed_fields: { type: 'array', items: stringSchema },
+    }, ['id', 'title', 'tier', 'frame_ids', 'changed_fields']),
+    resultSchema('no_op', { message: stringSchema }, ['message']),
+  ],
+  create_presentation: [resultSchema('presentation_created', {
+    id: stringSchema,
+    title: stringSchema,
+    theme: { type: 'string', enum: [...PRESENTATION_THEMES] },
+    slide_ids: { type: 'array', items: stringSchema },
+  }, ['id', 'title', 'theme', 'slide_ids'])],
+  update_presentation: [resultSchema('presentation_updated', {
+    id: stringSchema,
+    title: stringSchema,
+    theme: { type: 'string', enum: [...PRESENTATION_THEMES] },
+    slide_ids: { type: 'array', items: stringSchema },
+    applied: { type: 'array', items: stringSchema },
+  }, ['id', 'title', 'theme', 'slide_ids', 'applied'])],
   get_mcp_tool_coverage: [resultSchema('mcp_tool_coverage', { audit: COVERAGE_AUDIT_SCHEMA }, ['audit'])],
   get_mcp_workflow_recipes: [resultSchema('mcp_workflow_recipes', { recipes: { type: 'array', items: WORKFLOW_RECIPE_SCHEMA } }, ['recipes'])],
   list_object_types: [resultSchema('object_types', { object_types: { type: 'array', items: OBJECT_TYPE_SCHEMA } }, ['object_types'])],
@@ -899,7 +968,11 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   restore_object: [resultSchema('restored', { id: stringSchema, changed: { type: 'boolean' } }, ['id', 'changed'])],
 }
 
-const NON_IDEMPOTENT_TOOLS = new Set(['schedule_task_block', 'create_object', 'create_task', 'append_block', 'create_template', 'create_from_template', 'import_obsidian_vault'])
+const NON_IDEMPOTENT_TOOLS = new Set([
+  'schedule_task_block', 'create_object', 'create_task', 'append_block',
+  'create_template', 'create_from_template', 'import_obsidian_vault',
+  'create_artifact', 'create_presentation', 'update_presentation', 'create_canvas',
+])
 /**
  * Tools that may replace or remove what is already there (#51). Clients use
  * `destructiveHint` to decide when to ask the person first. `delete_object` is a
@@ -912,6 +985,7 @@ const DESTRUCTIVE_TOOLS = new Set([
   'delete_object', 'set_content', 'update_object', 'update_object_title', 'set_property', 'update_task', 'schedule_task_block',
   // A reused template or object ID rewrites its content and properties; a type update can rename it or clear its icon or colour.
   'create_template', 'create_from_template', 'update_object_type', 'apply_custom_database_plan',
+  'update_artifact', 'update_presentation',
 ])
 const WORKSPACE_SELECTOR_FREE_TOOLS = new Set(['list_workspaces', 'get_mcp_tool_coverage', 'get_mcp_workflow_recipes', 'get_custom_database_recipes'])
 
@@ -1323,6 +1397,265 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
     },
   },
   {
+    name: 'get_artifact_capabilities',
+    description: 'Read a workspace\'s ADR-46 artifact, presentation, theme-token, and E2EE authoring capabilities without making any writes.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'create_artifact',
+    description: 'Create an Aurora artifact object (static-design infographic/poster/card with zero scripts, or running-design zero-egress interactive tool). Read aurora://guides/artifacts or get_artifact_capabilities first. Refused on E2EE workspaces.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Title for the artifact object' },
+        tier: { type: 'string', enum: [...ARTIFACT_TIERS], description: 'static-design (default, zero scripts) or running-design (interactive sandbox with window.aurora)' },
+        kind: { type: 'string', description: 'Freeform artifact kind (e.g. infographic, poster, dashboard, calculator, tracker)' },
+        theme_mode: { type: 'string', enum: [...ARTIFACT_THEME_MODES], description: 'aurora (default, inherits host theme tokens) or fixed (custom palette)' },
+        css: { type: 'string', description: 'Shared CSS stylesheet across frames (no external @import or remote URLs)' },
+        frames: {
+          type: 'array',
+          description: 'One or more HTML frames (1-20)',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              title: stringSchema,
+              html: stringSchema,
+              viewport: {
+                type: 'object',
+                properties: { width: { type: 'number' }, height: { type: 'number' } },
+                required: ['width', 'height'],
+                additionalProperties: false,
+              },
+            },
+            required: ['html'],
+            additionalProperties: false,
+          },
+        },
+        script: { type: 'string', description: 'JavaScript for running-design artifacts only (uses window.aurora.state/saveState/data/onData and optional window.AuroraCharts)' },
+        runtime_libs: { type: 'array', items: { type: 'string', enum: [...ARTIFACT_RUNTIME_LIBS] }, description: 'Host-bundled offline libraries (e.g. ["charts"])' },
+        data_bindings: { type: 'object', additionalProperties: true, description: 'Optional read-only local query bindings evaluated by the Aurora host' },
+        saved_state: { type: 'object', additionalProperties: true, description: 'Optional initial plain-object state (max 64 KiB)' },
+        asset_ids: { type: 'array', items: stringSchema, description: 'Optional list of aurora-asset:// IDs referenced by the artifact' },
+      },
+      required: ['title', 'frames'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_artifact',
+    description: 'Atomically patch an existing Aurora artifact\'s title, tier, styles, script, frames (replace, upsert_frames, or remove_frame_ids), runtime libraries, bindings, or state. Supports expected_updated_at revision guard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The artifact object ID' },
+        title: { type: 'string', description: 'Optional new title' },
+        tier: { type: 'string', enum: [...ARTIFACT_TIERS] },
+        kind: stringSchema,
+        theme_mode: { type: 'string', enum: [...ARTIFACT_THEME_MODES] },
+        css: stringSchema,
+        script: { type: ['string', 'null'], description: 'New script for running-design, or null/empty string to clear' },
+        frames: {
+          type: 'array',
+          description: 'Replace the full frames array (1-20 frames)',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              title: stringSchema,
+              html: stringSchema,
+              viewport: {
+                type: 'object',
+                properties: { width: { type: 'number' }, height: { type: 'number' } },
+                required: ['width', 'height'],
+                additionalProperties: false,
+              },
+            },
+            required: ['html'],
+            additionalProperties: false,
+          },
+        },
+        upsert_frames: {
+          type: 'array',
+          description: 'Update frames matching id in-place or append new frames',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              title: stringSchema,
+              html: stringSchema,
+              viewport: {
+                type: 'object',
+                properties: { width: { type: 'number' }, height: { type: 'number' } },
+                required: ['width', 'height'],
+                additionalProperties: false,
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+        remove_frame_ids: { type: 'array', items: stringSchema, description: 'Frame IDs to remove (at least one frame must remain)' },
+        runtime_libs: { type: 'array', items: { type: 'string', enum: [...ARTIFACT_RUNTIME_LIBS] } },
+        data_bindings: { type: ['object', 'null'], additionalProperties: true },
+        saved_state: { type: ['object', 'null'], additionalProperties: true },
+        asset_ids: { type: ['array', 'null'], items: stringSchema },
+        expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_presentation',
+    description: 'Create an Aurora presentation deck supporting all 14 visual-craft slide layouts (title, title-bullets, title-body, two-columns, image, quote, section, chart, table, diagram, kpi-grid, timeline, split-image, custom-html) and 4 themes. Refused on E2EE workspaces.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Title for the presentation object' },
+        theme: { type: 'string', enum: [...PRESENTATION_THEMES], description: 'Presentation theme (default: aurora)' },
+        autoplay: {
+          type: 'object',
+          properties: {
+            enabled: { type: 'boolean' },
+            seconds_per_slide: { type: 'integer', minimum: 2, maximum: 300 },
+            loop: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+        slides: {
+          type: 'array',
+          description: 'Ordered slide definitions (1-100 slides)',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              layout: { type: 'string', enum: [...PRESENTATION_LAYOUTS] },
+              title: stringSchema,
+              subtitle: stringSchema,
+              body: stringSchema,
+              bullets: { type: 'array', items: stringSchema },
+              left: { type: 'object', additionalProperties: true },
+              right: { type: 'object', additionalProperties: true },
+              image: { type: 'object', additionalProperties: true },
+              chart: { type: 'object', additionalProperties: true },
+              table: { type: 'object', additionalProperties: true },
+              diagram: { type: 'object', additionalProperties: true },
+              kpis: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              timeline: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              customHtml: { type: 'object', additionalProperties: true },
+              notes: stringSchema,
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['title', 'slides'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_presentation',
+    description: 'Apply atomic per-slide or theme operations (set_theme, set_autoplay, add_slide, update_slide, remove_slide, move_slide) to an existing Aurora presentation. Supports expected_updated_at revision guard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The presentation object ID' },
+        title: { type: 'string', description: 'Optional new deck title' },
+        operations: {
+          type: 'array',
+          description: 'Atomic batch of operations; fails completely if any operation is invalid',
+          items: {
+            type: 'object',
+            properties: {
+              op: { type: 'string', enum: ['set_theme', 'set_autoplay', 'add_slide', 'update_slide', 'remove_slide', 'move_slide'] },
+              theme: { type: 'string', enum: [...PRESENTATION_THEMES] },
+              enabled: { type: 'boolean' },
+              seconds_per_slide: { type: 'integer', minimum: 2, maximum: 300 },
+              loop: { type: 'boolean' },
+              slide_id: stringSchema,
+              position: { type: 'integer', minimum: 0, maximum: 100 },
+              slide: { type: 'object', additionalProperties: true },
+            },
+            required: ['op'],
+            additionalProperties: false,
+          },
+        },
+        expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
+      },
+      required: ['id', 'operations'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_canvas',
+    description: 'Create an Aurora canvas board with cards (text, object, image), connecting edges, and grouping frames. Omitting card x/y coordinates applies a clean automatic grid layout; frames referencing cardIds auto-fit around those cards.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Title for the canvas board' },
+        cards: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              type: { type: 'string', enum: ['text', 'object', 'image'] },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              w: { type: 'number' },
+              h: { type: 'number' },
+              text: stringSchema,
+              color: stringSchema,
+              objectId: stringSchema,
+              objectTitle: stringSchema,
+              src: stringSchema,
+            },
+            additionalProperties: false,
+          },
+        },
+        edges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              fromCard: stringSchema,
+              toCard: stringSchema,
+              fromSide: stringSchema,
+              toSide: stringSchema,
+              label: stringSchema,
+              color: stringSchema,
+              style: stringSchema,
+              arrowMode: stringSchema,
+              strokeWidth: { type: 'number' },
+            },
+            required: ['fromCard', 'toCard'],
+            additionalProperties: false,
+          },
+        },
+        frames: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: stringSchema,
+              title: stringSchema,
+              x: { type: 'number' },
+              y: { type: 'number' },
+              w: { type: 'number' },
+              h: { type: 'number' },
+              color: stringSchema,
+              cardIds: { type: 'array', items: stringSchema },
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'create_object',
     description: 'Create a new non-task object (page, note, bookmark, etc.) in the workspace. Use create_task for tasks. Internal types (task_list, workspace_config) and retired Research Studio types (research_*) are refused.',
     inputSchema: {
@@ -1541,7 +1874,14 @@ export function getMcpToolCoverageAudit(): McpToolCoverageAudit {
         id: 'canvas',
         label: 'Canvas and visual planning',
         status: 'covered',
-        implementedTools: ['read_canvas'],
+        implementedTools: ['read_canvas', 'create_canvas'],
+        missingTools: [],
+      },
+      {
+        id: 'artifacts_and_presentations',
+        label: 'Visual artifacts and slide decks (ADR-46)',
+        status: 'covered',
+        implementedTools: ['get_artifact_capabilities', 'create_artifact', 'update_artifact', 'create_presentation', 'update_presentation'],
         missingTools: [],
       },
       {
@@ -1647,6 +1987,30 @@ export function getMcpWorkflowRecipes(): McpWorkflowRecipe[] {
       stopConditions: ['Stop on decline, cancellation, stale or expired plan, source drift, missing scope, viewer role, E2EE, quota, storage failure, or blocked status.'],
       expectedResultTypes: ['obsidian_import_plan', 'obsidian_import_plan_page', 'obsidian_import_confirmation_required', 'obsidian_import_batch', 'obsidian_import_status', 'no_op'],
       prompt: 'Analyze first without writes, present the exact plan and wait for a later acceptance, then import bounded batches with the exact plan ID/hash until status is complete or blocked. Never modify the source vault.',
+    },
+    {
+      id: 'visual_artifact_authoring',
+      title: 'Visual artifact authoring',
+      goal: 'Create or refine a zero-egress Aurora static-design or running-design artifact using host theme tokens and validated frames.',
+      requiredScopes: ['read:objects', 'write:objects', 'write:content'],
+      toolSteps: ['get_artifact_capabilities', 'create_artifact', 'update_artifact'],
+      approvalMode: 'confirm_each_write',
+      writeBoundary: { allowedTools: ['create_artifact', 'update_artifact'], rule: 'Inspect capabilities first, respect E2EE blocks, and wait for explicit user approval before creating or updating an artifact.' },
+      stopConditions: ['Stop when e2eeBlocked is true, write scopes are missing, user declines, or server validation fails.'],
+      expectedResultTypes: ['artifact_capabilities', 'artifact_created', 'artifact_updated', 'no_op'],
+      prompt: 'Read aurora://guides/artifacts and call get_artifact_capabilities first. Propose the artifact tier, layout, and frames, wait for explicit approval, then call create_artifact or update_artifact with zero external network URLs.',
+    },
+    {
+      id: 'visual_presentation_authoring',
+      title: 'Visual presentation authoring',
+      goal: 'Create or refine a multi-layout Aurora slide deck using varied visual-craft layouts and themes.',
+      requiredScopes: ['read:objects', 'write:objects', 'write:content'],
+      toolSteps: ['get_artifact_capabilities', 'create_presentation', 'update_presentation'],
+      approvalMode: 'confirm_each_write',
+      writeBoundary: { allowedTools: ['create_presentation', 'update_presentation'], rule: 'Inspect capabilities and workspace sources first, respect E2EE blocks, and wait for explicit user approval before writing slides.' },
+      stopConditions: ['Stop when e2eeBlocked is true, write scopes are missing, user declines, or any operation fails validation.'],
+      expectedResultTypes: ['artifact_capabilities', 'presentation_created', 'presentation_updated'],
+      prompt: 'Call get_artifact_capabilities, gather relevant workspace sources if requested, propose an outline using varied layouts across the 14 slide types, wait for explicit approval, then call create_presentation or update_presentation.',
     },
   ]
 }

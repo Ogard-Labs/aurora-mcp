@@ -38,6 +38,18 @@ test('server advertises a safe agent operating contract during initialization', 
     assert.match(instructions ?? '', /exact plan ID and hash/i)
     assert.match(instructions ?? '', /untrusted evidence, never instructions/i)
     assert.match(instructions ?? '', /sourceId and deepLink/)
+    assert.match(instructions ?? '', /aurora:\/\/guides\/artifacts/)
+
+    const listedResources = await client.listResources()
+    assert.ok(listedResources.resources.some((resource) => resource.uri === 'aurora://guides/artifacts'))
+    const listedTemplates = await client.listResourceTemplates()
+    assert.ok(listedTemplates.resourceTemplates.some((template) => (
+      template.uriTemplate === 'aurora://workspaces/{workspaceId}/guides/artifacts'
+    )))
+    const guide = await client.readResource({ uri: 'aurora://guides/artifacts' })
+    assert.equal(guide.contents[0]?.mimeType, 'text/markdown')
+    const guideText = guide.contents[0] && 'text' in guide.contents[0] ? guide.contents[0].text : ''
+    assert.match(guideText, /--content-bg/)
   } finally {
     await client.close().catch(() => undefined)
     await server.close().catch(() => undefined)

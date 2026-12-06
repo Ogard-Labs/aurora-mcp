@@ -12,10 +12,22 @@ the approval-gated custom-database and Obsidian workflows.
 
 ## Prompts, resources, and completions
 
+The server exposes the static resource `aurora://guides/artifacts` and the
+workspace-scoped template `aurora://workspaces/{workspaceId}/guides/artifacts`
+for Aurora's visual authoring contract (24 host CSS tokens such as `--content-bg`
+and `--surface`, artifact tiers `static-design` and `running-design`, zero-egress
+sandbox rules, 14 presentation layouts, and live E2EE
+status), alongside `aurora://workspaces/{workspaceId}/projects/{projectId}/context`
+for project context. Guided prompts cover project resumption (`resume_project`),
+custom databases (`custom_database_design`), templates (`template_instantiation`),
+Obsidian imports (`obsidian_import`), and visual authoring
+(`create-visual-artifact`, `create-interactive-tool`, `create-visual-deck`).
+
 The server advertises MCP argument completions for prompt and resource-template
 arguments. Supported suggestions include granted workspace IDs/aliases,
 project IDs/titles, custom-database recipe IDs, existing object-type IDs/names,
-and template IDs/titles. Dynamic suggestions require a previously resolved
+template IDs/titles, artifact `theme_mode` values, and presentation `theme`
+values. Dynamic suggestions require a previously resolved
 workspace argument in completion context and never cross workspace grants.
 Results are filtered and capped at 100 values.
 When a bounded backend page is not exhaustive, the completion sets `hasMore`
@@ -90,6 +102,12 @@ including object lookup and startup membership verification.
 | `get_task` | Read one task with every field, names resolved, its description, recurrence rule and next occurrence (for a completed repeating task, the rule it ran on and the occurrence its completion created). Its `updated_at` is the revision to pass back to `update_task` as `expected_updated_at`, like `get_object`'s. | `read:objects`, `read:tasks` |
 | `list_week_plan` | Read the Monday-start planning week and optional unscheduled tasks. | `read:objects`, `read:tasks` |
 | `read_canvas` | Read Canvas cards, edges, references, frames, and warnings. | `read:objects`, `read:content` |
+| `get_artifact_capabilities` | Read workspace visual artifact and presentation capabilities (tiers, theme modes, 24 host CSS tokens, 14 presentation layouts, runtime libraries, asset URI scheme, and E2EE status). | `read:objects` |
+| `create_artifact` | Create a sandboxed `static-design` or `running-design` visual artifact with validated frames, HTML/CSS, optional JS (`running-design`), and optional `saved_state`. | `read:objects`, `write:objects`, `write:content` |
+| `update_artifact` | Patch an existing artifact's title, `theme_mode`, `runtime_libs`, frames, or `saved_state`. Accepts `expected_updated_at`. | `read:objects`, `read:content`, `write:content`; add `write:objects` when renaming |
+| `create_presentation` | Create a presentation deck using Aurora's 14 slide layouts (including `custom-html` sandboxed HTML/CSS slides) and 4 themes (`aurora`, `midnight`, `paper`, `sunset`). | `read:objects`, `write:objects`, `write:content` |
+| `update_presentation` | Apply atomic slide operations (`add_slide`, `update_slide`, `remove_slide`, `move_slide`, `set_theme`) and optional rename to an existing presentation. Accepts `expected_updated_at`. | `read:objects`, `read:content`, `write:content`; add `write:objects` when renaming |
+| `create_canvas` | Create a visual Canvas board with auto-laid-out or positioned cards, edges, and frames. | `read:objects`, `write:objects`, `write:content` |
 | `get_project_context` | Load a bounded, citation-ready project resume packet. | `read:objects`; add `read:content`, `read:tasks`, and `search` for all optional sections |
 | `list_project_changes` | Read bounded project changes after a required cursor. | `read:objects` |
 | `schedule_task_block` | Schedule a task or create a task-backed time block. | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` |
@@ -106,7 +124,8 @@ including object lookup and startup membership verification.
 
 ### Revisions and dry runs
 
-`update_object`, `set_content`, `set_property` and `update_task` accept an
+`update_object`, `set_content`, `set_property`, `update_task`, `update_artifact`,
+and `update_presentation` accept an
 optional `expected_updated_at`: the `updated_at` that `get_object` (or, for a task, `get_task`) returned.
 When the object or any of its properties changed since, the tool writes
 nothing and returns `{ "type": "error", "code": "conflict", "current_updated_at": … }`.
@@ -154,16 +173,20 @@ as execution constraints, not suggestions.
 | Template instantiation | `read:objects`; add `write:objects`, `write:content` for creation | "Resolve one template, show its exact ID and optional planned object ID, and wait for approval before creating." |
 | Obsidian dry run | `read:objects` plus local vault authorization | "Analyze the configured vault, show the plan and warnings, and do not import." |
 | Approved Obsidian import | `read:objects`, `write:objects`, `write:content` | "After my later acceptance, import bounded batches with this exact plan ID/hash and report status." |
+| Visual artifact authoring | `read:objects` first; add `write:objects`, `write:content` (and `read:content` for updates) | "Inspect artifact capabilities, propose the artifact design and tier, and wait for my approval before writing." |
+| Visual presentation authoring | `read:objects` first; add `write:objects`, `write:content` (and `read:content` for updates) | "Inspect presentation layouts and theme options, outline the slide plan, and wait for my approval before writing." |
 
 Tool annotations mark every tool that replaces or removes data with
 `destructiveHint: true`: `set_content`, `update_object`, `update_object_title`,
-`set_property`, `update_task`, `schedule_task_block` and `delete_object`.
+`set_property`, `update_task`, `schedule_task_block`, `update_artifact`,
+`update_presentation`, and `delete_object`.
 `create_template`, `create_from_template`, `update_object_type` and
 `apply_custom_database_plan` are marked destructive too: a reused template or
 object ID rewrites its content and property values, and a type update can
 rename a type or clear its icon or colour.
 Clients that confirm destructive calls ask before these run. Tools that only add
-(`create_object`, `create_task`, `append_block`, `restore_object`,
+(`create_object`, `create_task`, `create_artifact`, `create_presentation`,
+`create_canvas`, `append_block`, `restore_object`,
 `import_obsidian_vault`) are not marked destructive. `openWorldHint` is `false` for every tool, since each one works on
 the person's own workspace or local vault.
 

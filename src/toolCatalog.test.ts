@@ -147,8 +147,13 @@ test('MCP tool catalog exposes planning and canvas coverage with priorities', ()
   assert.deepEqual(areas.get('calendar')?.implementedTools, ['list_week_plan', 'schedule_task_block'])
   assert.deepEqual(areas.get('calendar')?.missingTools, [])
   assert.equal(areas.get('canvas')?.status, 'covered')
-  assert.deepEqual(areas.get('canvas')?.implementedTools, ['read_canvas'])
+  assert.deepEqual(areas.get('canvas')?.implementedTools, ['read_canvas', 'create_canvas'])
   assert.deepEqual(areas.get('canvas')?.missingTools, [])
+  assert.equal(areas.get('artifacts_and_presentations')?.status, 'covered')
+  assert.deepEqual(areas.get('artifacts_and_presentations')?.implementedTools, [
+    'get_artifact_capabilities', 'create_artifact', 'update_artifact', 'create_presentation', 'update_presentation',
+  ])
+  assert.deepEqual(areas.get('artifacts_and_presentations')?.missingTools, [])
   assert.equal(areas.get('obsidian_import')?.status, 'covered')
   assert.deepEqual(areas.get('obsidian_import')?.implementedTools, [
     'analyze_obsidian_vault', 'get_obsidian_import_plan', 'import_obsidian_vault', 'get_obsidian_import_status',
@@ -159,7 +164,11 @@ test('MCP workflow recipes provide usable agent task plans', () => {
   const recipes = getMcpWorkflowRecipes()
   const ids = recipes.map((recipe) => recipe.id)
 
-  assert.deepEqual(ids, ['weekly_summary', 'task_triage', 'research_synthesis', 'source_lookup', 'custom_database_design', 'template_instantiation', 'obsidian_import'])
+  assert.deepEqual(ids, [
+    'weekly_summary', 'task_triage', 'research_synthesis', 'source_lookup',
+    'custom_database_design', 'template_instantiation', 'obsidian_import',
+    'visual_artifact_authoring', 'visual_presentation_authoring',
+  ])
   assert.ok(recipes.every((recipe) => recipe.toolSteps.length > 0))
   assert.ok(recipes.find((recipe) => recipe.id === 'task_triage')?.toolSteps.includes('update_task'))
   assert.ok(recipes.find((recipe) => recipe.id === 'custom_database_design')?.toolSteps.includes('apply_custom_database_plan'))
@@ -210,6 +219,12 @@ test('MCP tool catalog authoritatively classifies every registered tool effect',
     list_week_plan: 'read',
     schedule_task_block: 'write',
     read_canvas: 'read',
+    create_canvas: 'write',
+    get_artifact_capabilities: 'read',
+    create_artifact: 'write',
+    update_artifact: 'write',
+    create_presentation: 'write',
+    update_presentation: 'write',
     get_project_context: 'read',
     list_project_changes: 'read',
     get_mcp_tool_coverage: 'read',
@@ -249,8 +264,12 @@ test('every tool declares output schema and accurate effect annotations', () => 
   const destructiveTools = new Set([
     'delete_object', 'set_content', 'update_object', 'update_object_title', 'set_property', 'update_task', 'schedule_task_block',
     'create_template', 'create_from_template', 'update_object_type', 'apply_custom_database_plan',
+    'update_artifact', 'update_presentation',
   ])
-  const nonIdempotentTools = new Set(['schedule_task_block', 'create_object', 'create_task', 'append_block', 'create_template', 'create_from_template', 'import_obsidian_vault'])
+  const nonIdempotentTools = new Set([
+    'schedule_task_block', 'create_object', 'create_task', 'append_block', 'create_template', 'create_from_template', 'import_obsidian_vault',
+    'create_artifact', 'create_presentation', 'update_presentation', 'create_canvas',
+  ])
   const successResultTypes: Record<string, string[]> = {
     list_workspaces: ['workspaces'],
     search_objects: ['objects'],
@@ -270,6 +289,12 @@ test('every tool declares output schema and accurate effect annotations', () => 
     list_week_plan: ['week_plan'],
     schedule_task_block: ['scheduled_task_block'],
     read_canvas: ['canvas'],
+    create_canvas: ['canvas_created'],
+    get_artifact_capabilities: ['artifact_capabilities'],
+    create_artifact: ['artifact_created'],
+    update_artifact: ['artifact_updated', 'no_op'],
+    create_presentation: ['presentation_created'],
+    update_presentation: ['presentation_updated'],
     get_project_context: ['project_context', 'project_context', 'project_context'],
     list_project_changes: ['project_changes', 'project_changes'],
     get_mcp_tool_coverage: ['mcp_tool_coverage'],
