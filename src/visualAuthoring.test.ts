@@ -82,6 +82,16 @@ test('buildArtifactContent validates tiers, strips unsafe static-design tags, an
   assert.equal(staticArtifact.frames[0]?.html, '<div class="card">Hello</div>')
   assert.equal(staticArtifact.script, undefined)
 
+  // Verify fixpoint HTML tag stripping catches weird closing tags, nested tag-splicing, and unclosed tags.
+  const hardened = buildArtifactContent({
+    tier: 'static-design',
+    frames: [{
+      id: 'hardened',
+      html: '<meta charset="utf-8"><scr<script></script>ipt>alert(1)</script\t\n bar><ba<base href="x">se href="https://evil.test"><p>Safe</p><script>unclosed',
+    }],
+  })
+  assert.equal(hardened.frames[0]?.html, '<meta charset="utf-8"><p>Safe</p>')
+
   assert.throws(
     () => buildArtifactContent({
       tier: 'static-design',

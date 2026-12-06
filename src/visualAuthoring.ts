@@ -54,16 +54,163 @@ function shortId(prefix: string): string {
   return `${prefix}-${randomBytes(5).toString('hex')}`
 }
 
-function stripInlineScripts(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<script\b[^>]*>[\s\S]*$/gi, '')
+function isAsciiTagNameChar(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 45
 }
 
-function stripUnsafeNavTags(html: string): string {
-  return html
-    .replace(/<meta\b[^>]*http-equiv\s*=\s*(['"]?)\s*refresh\s*\1[^>]*>/gi, '')
-    .replace(/<base\b[^>]*>/gi, '')
+function isTagDelimiter(code: number): boolean {
+  return code === 62 || code === 47 || code === 32 || code === 9 || code === 10 || code === 13 || code === 12
+}
+
+/** Find the closing `>` of an HTML tag starting at `<`, respecting quoted attributes. */
+function findTagEnd(html: string, start: number): number {
+  let quote = 0
+  for (let i = start + 1; i < html.length; i += 1) {
+    const ch = html.charCodeAt(i)
+    if (quote !== 0) {
+      if (ch === quote) quote = 0
+      continue
+    }
+    if (ch === 34 || ch === 39) {
+      quote = ch
+      continue
+    }
+    if (ch === 62) return i
+  }
+  return -1
+}
+
+function readTagName(html: string, start: number): { name: string; end: number } | null {
+  let i = start
+  while (i < html.length && isAsciiTagNameChar(html.charCodeAt(i))) i += 1
+  if (i === start) return null
+  if (i < html.length && !isTagDelimiter(html.charCodeAt(i))) return null
+  return { name: html.slice(start, i).toLowerCase(), end: i }
+}
+
+/** Match any HTML5 `</script...>` closing tag (including trailing whitespace/attributes before `>`). */
+function findScriptBlockEnd(html: string, from: number): number {
+  let i = from
+  while (i < html.length) {
+    const lt = html.indexOf('<', i)
+    if (lt < 0) return html.length
+    if (html.charCodeAt(lt + 1) === 47) {
+      const tag = readTagName(html, lt + 2)
+      if (tag?.name === 'script') {
+        const closeGt = html.indexOf('>', tag.end)
+        return closeGt < 0 ? html.length : closeGt + 1
+      }
+    }
+    i = lt + 1
+  }
+  return html.length
+}
+
+function hasRefreshHttpEquiv(tagBody: string): boolean {
+  let i = 0
+  const len = tagBody.length
+  while (i < len) {
+    while (i < len && isTagDelimiter(tagBody.charCodeAt(i))) i += 1
+    const nameStart = i
+    while (i < len && !isTagDelimiter(tagBody.charCodeAt(i)) && tagBody.charCodeAt(i) !== 61) i += 1
+    const attrName = tagBody.slice(nameStart, i).toLowerCase()
+    while (i < len && isTagDelimiter(tagBody.charCodeAt(i))) i += 1
+    let attrValue = ''
+    if (i < len && tagBody.charCodeAt(i) === 61) {
+      i += 1
+      while (i < len && isTagDelimiter(tagBody.charCodeAt(i))) i += 1
+      if (i < len && (tagBody.charCodeAt(i) === 34 || tagBody.charCodeAt(i) === 39)) {
+        const quote = tagBody.charCodeAt(i)
+        i += 1
+        const valStart = i
+        while (i < len && tagBody.charCodeAt(i) !== quote) i += 1
+        attrValue = tagBody.slice(valStart, i)
+        if (i < len) i += 1
+      } else {
+        const valStart = i
+        while (i < len && !isTagDelimiter(tagBody.charCodeAt(i))) i += 1
+        attrValue = tagBody.slice(valStart, i)
+      }
+    }
+    if (attrName === 'http-equiv' && attrValue.trim().toLowerCase() === 'refresh') {
+      return true
+    }
+  }
+  return false
+}
+
+function stripForbiddenHtmlOnce(
+  html: string,
+  options: { scripts: boolean; navTags: boolean; strayClosingScripts: boolean },
+): string {
+  let out = ''
+  let cursor = 0
+  let i = 0
+  while (i < html.length) {
+    const lt = html.indexOf('<', i)
+    if (lt < 0) break
+    if (html.charCodeAt(lt + 1) === 47) {
+      if (options.strayClosingScripts) {
+        const closing = readTagName(html, lt + 2)
+        if (closing?.name === 'script') {
+          out += html.slice(cursor, lt)
+          const gt = html.indexOf('>', closing.end)
+          cursor = gt < 0 ? html.length : gt + 1
+          i = cursor
+          continue
+        }
+      }
+      i = lt + 1
+      continue
+    }
+    const tag = readTagName(html, lt + 1)
+    if (!tag) {
+      i = lt + 1
+      continue
+    }
+    if (options.scripts && tag.name === 'script') {
+      out += html.slice(cursor, lt)
+      const openEnd = findTagEnd(html, lt)
+      cursor = openEnd < 0 ? html.length : findScriptBlockEnd(html, openEnd + 1)
+      i = cursor
+      continue
+    }
+    if (options.navTags && tag.name === 'base') {
+      out += html.slice(cursor, lt)
+      const tagEnd = findTagEnd(html, lt)
+      cursor = tagEnd < 0 ? html.length : tagEnd + 1
+      i = cursor
+      continue
+    }
+    if (options.navTags && tag.name === 'meta') {
+      const tagEnd = findTagEnd(html, lt)
+      const body = html.slice(tag.end, tagEnd < 0 ? html.length : tagEnd)
+      if (hasRefreshHttpEquiv(body)) {
+        out += html.slice(cursor, lt)
+        cursor = tagEnd < 0 ? html.length : tagEnd + 1
+        i = cursor
+        continue
+      }
+    }
+    i = lt + 1
+  }
+  return cursor === 0 ? html : out + html.slice(cursor)
+}
+
+/** Strip forbidden HTML elements to a fixpoint so nested tag-splicing cannot re-form them. */
+function stripForbiddenHtml(html: string, options: { scripts: boolean; navTags: boolean }): string {
+  let current = html
+  while (true) {
+    const next = stripForbiddenHtmlOnce(current, { ...options, strayClosingScripts: false })
+    if (next === current) break
+    current = next
+  }
+  if (!options.scripts) return current
+  while (true) {
+    const next = stripForbiddenHtmlOnce(current, { ...options, strayClosingScripts: true })
+    if (next === current) return current
+    current = next
+  }
 }
 
 function isSafeImageSrc(raw: string): boolean {
@@ -130,8 +277,7 @@ function normalizeArtifactFrame(raw: unknown, index: number, tier: ArtifactTier)
   }
   const id = typeof raw['id'] === 'string' && raw['id'].trim() ? raw['id'].trim().slice(0, 64) : `frame-${index + 1}`
   const title = typeof raw['title'] === 'string' && raw['title'].trim() ? raw['title'].trim().slice(0, 120) : `Frame ${index + 1}`
-  const cleaned = stripUnsafeNavTags(raw['html'])
-  const html = tier === 'static-design' ? stripInlineScripts(cleaned) : cleaned
+  const html = stripForbiddenHtml(raw['html'], { scripts: tier === 'static-design', navTags: true })
   const viewport = normalizeViewport(raw['viewport'], `frames[${index}]`)
   return { id, title, html, ...(viewport ? { viewport } : {}) }
 }
@@ -601,7 +747,7 @@ function normalizeSlide(raw: unknown, index: number): NormalizedPresentationSlid
       if (customHtmlRaw['css'].trim()) css = customHtmlRaw['css']
     }
     slide.customHtml = {
-      html: stripInlineScripts(stripUnsafeNavTags(customHtmlRaw['html'])),
+      html: stripForbiddenHtml(customHtmlRaw['html'], { scripts: true, navTags: true }),
       ...(css !== undefined ? { css } : {}),
     }
   }
