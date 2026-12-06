@@ -72,6 +72,74 @@ export const RECURRENCE_SUCCESSOR_ID_LENGTH = 15
 export const EMAIL_VERIFICATION_REQUIRED_CODE = 'email_verification_required'
 export const WRITE_REFUSED_CODE = 'write_refused'
 
+/** ADR-46 structured artifact, presentation, and asset URI contract (auroradocs `apps/api/src/lib/structuredContentValidation.ts`). */
+export const ARTIFACT_TIERS = ['static-design', 'running-design'] as const
+export type ArtifactTier = (typeof ARTIFACT_TIERS)[number]
+
+export const ARTIFACT_THEME_MODES = ['aurora', 'fixed'] as const
+export type ArtifactThemeMode = (typeof ARTIFACT_THEME_MODES)[number]
+
+export const ARTIFACT_RUNTIME_LIBS = ['charts'] as const
+export type ArtifactRuntimeLib = (typeof ARTIFACT_RUNTIME_LIBS)[number]
+
+export const ARTIFACT_THEME_TOKENS = [
+  '--content-bg',
+  '--surface',
+  '--hover',
+  '--border',
+  '--text-1',
+  '--text-2',
+  '--text-3',
+  '--accent',
+  '--accent-ink',
+  '--accent-text',
+  '--accent-quiet-solid',
+  '--danger',
+  '--danger-ink',
+  '--success',
+  '--success-ink',
+  '--warning',
+  '--warning-ink',
+  '--cat-blue',
+  '--cat-green',
+  '--cat-orange',
+  '--cat-purple',
+  '--cat-magenta',
+  '--cat-teal',
+  '--cat-red',
+] as const
+
+export const PRESENTATION_LAYOUTS = [
+  'title',
+  'title-bullets',
+  'title-body',
+  'two-columns',
+  'image',
+  'quote',
+  'section',
+  'chart',
+  'table',
+  'diagram',
+  'kpi-grid',
+  'timeline',
+  'split-image',
+  'custom-html',
+] as const
+export type PresentationLayout = (typeof PRESENTATION_LAYOUTS)[number]
+
+export const PRESENTATION_THEMES = ['aurora', 'midnight', 'paper', 'sunset'] as const
+export type PresentationTheme = (typeof PRESENTATION_THEMES)[number]
+
+export const MAX_ARTIFACT_FRAMES = 20
+export const MAX_ARTIFACT_HTML_CHARS = 180_000
+export const MAX_ARTIFACT_CSS_CHARS = 120_000
+export const MAX_ARTIFACT_SCRIPT_CHARS = 120_000
+export const MAX_ARTIFACT_SAVED_STATE_BYTES = 64_000
+export const MAX_PRESENTATION_SLIDES = 100
+export const MAX_PRESENTATION_CUSTOM_HTML_CHARS = 64_000
+export const MAX_PRESENTATION_CUSTOM_CSS_CHARS = 32_000
+export const AURORA_ASSET_URI_SCHEME = 'aurora-asset://'
+
 /** AuroraCloud routes the server calls outside the collections API. */
 export const AURORA_ROUTES = {
   mcpWorkspaces: '/api/mcp/workspaces',
@@ -358,5 +426,85 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     file: 'apps/api/src/routes/workspaces.ts',
     source: `app.get<{ Params: { workspaceId: string } }>( '${AURORA_ROUTES.workspaceMembers}',`,
     usedBy: ['src/auroraClient.ts'],
+  },
+  {
+    id: 'artifact-tiers',
+    what: 'supported artifact tiers',
+    value: ARTIFACT_TIERS.map((tier) => `'${tier}'`).join(', '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const ARTIFACT_TIERS = [${ARTIFACT_TIERS.map((tier) => `'${tier}'`).join(', ')}] as const`,
+    usedBy: ['src/visualAuthoring.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'artifact-theme-modes',
+    what: 'supported artifact theme modes',
+    value: ARTIFACT_THEME_MODES.map((mode) => `'${mode}'`).join(', '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const ARTIFACT_THEME_MODES = [${ARTIFACT_THEME_MODES.map((mode) => `'${mode}'`).join(', ')}] as const`,
+    usedBy: ['src/visualAuthoring.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'artifact-runtime-libs',
+    what: 'supported artifact runtime libraries',
+    value: ARTIFACT_RUNTIME_LIBS.map((lib) => `'${lib}'`).join(', '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const ARTIFACT_RUNTIME_LIBS = [${ARTIFACT_RUNTIME_LIBS.map((lib) => `'${lib}'`).join(', ')}] as const`,
+    usedBy: ['src/visualAuthoring.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'artifact-theme-tokens',
+    what: 'Aurora CSS custom properties injected into themeMode: aurora artifacts',
+    value: ARTIFACT_THEME_TOKENS.map((token) => `'${token}',`).join(' '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const ARTIFACT_THEME_TOKENS = [ ${ARTIFACT_THEME_TOKENS.map((token) => `'${token}',`).join(' ')} ] as const`,
+    usedBy: ['src/mcpSurfaces.ts', 'src/visualAuthoring.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'artifact-max-frames',
+    what: 'maximum frames per artifact',
+    value: String(MAX_ARTIFACT_FRAMES),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const MAX_ARTIFACT_FRAMES = ${MAX_ARTIFACT_FRAMES}`,
+    usedBy: ['src/visualAuthoring.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'presentation-layouts',
+    what: 'supported presentation slide layouts',
+    value: PRESENTATION_LAYOUTS.map((layout) => `'${layout}',`).join(' '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const PRESENTATION_LAYOUTS = [ ${PRESENTATION_LAYOUTS.map((layout) => `'${layout}',`).join(' ')} ] as const`,
+    usedBy: ['src/visualAuthoring.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'presentation-themes',
+    what: 'supported presentation themes',
+    value: PRESENTATION_THEMES.map((theme) => `'${theme}'`).join(', '),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const PRESENTATION_THEMES = [${PRESENTATION_THEMES.map((theme) => `'${theme}'`).join(', ')}] as const`,
+    usedBy: ['src/visualAuthoring.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'presentation-max-slides',
+    what: 'maximum slides per presentation',
+    value: String(MAX_PRESENTATION_SLIDES),
+    file: 'apps/api/src/lib/structuredContentValidation.ts',
+    source: `export const MAX_PRESENTATION_SLIDES = ${MAX_PRESENTATION_SLIDES}`,
+    usedBy: ['src/visualAuthoring.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'artifact-asset-uri-scheme',
+    what: 'first-party asset URI scheme advertised by import-capabilities',
+    value: AURORA_ASSET_URI_SCHEME,
+    file: 'apps/api/src/routes/mcpAttachments.ts',
+    source: `assetUriScheme: '${AURORA_ASSET_URI_SCHEME}',`,
+    usedBy: ['src/auroraClient.ts', 'src/mcpSurfaces.ts'],
   },
 ]

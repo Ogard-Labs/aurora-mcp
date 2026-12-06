@@ -11,6 +11,7 @@ import { ToolInputError, toSafeToolError } from './errors.js'
 import {
   getAuroraPromptDefinitions,
   getAuroraPrompt,
+  getAuroraResources,
   getAuroraResourceTemplates,
   getAuroraServerInstructions,
   completeAuroraArgument,
@@ -51,6 +52,7 @@ export function createAuroraMcpServer(context: AuroraConnectionContext): Server 
       cacheHints: {
         'tools/list': LIST_CACHE,
         'prompts/list': LIST_CACHE,
+        'resources/list': LIST_CACHE,
         'resources/templates/list': LIST_CACHE,
         'resources/read': READ_CACHE,
         'server/discover': LIST_CACHE,
@@ -134,6 +136,10 @@ export function createAuroraMcpServer(context: AuroraConnectionContext): Server 
       throw error
     }
   })
+
+  server.setRequestHandler('resources/list', async (_request, ctx) => withCacheHint({
+    resources: getAuroraResources(),
+  }, ctx, LIST_CACHE))
 
   server.setRequestHandler('resources/templates/list', async (_request, ctx) => withCacheHint({
     resourceTemplates: getAuroraResourceTemplates(),

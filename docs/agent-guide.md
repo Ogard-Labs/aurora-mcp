@@ -39,6 +39,9 @@ template, Obsidian, and initialization-instruction support.
 | Reuse a template | `template_instantiation` prompt | `list_templates`, `create_from_template` | Confirm exact template and optional planned object ID |
 | Recover a trashed object | Read the target identity | `restore_object` | Confirm the exact object ID to restore |
 | Import an Obsidian vault | `obsidian_import` prompt | analyze, plan pages, import batches, status | Later explicit acceptance of exact plan |
+| Create or edit a visual artifact | `create-visual-artifact` / `create-interactive-tool` prompt or `aurora://guides/artifacts` | `get_artifact_capabilities`, `create_artifact`, `update_artifact` | Confirm title, tier, and content; pass `expected_updated_at` on updates |
+| Create or edit a presentation | `create-visual-deck` prompt or `aurora://guides/artifacts` | `get_artifact_capabilities`, `create_presentation`, `update_presentation` | Confirm outline/operations; pass `expected_updated_at` on updates |
+| Create a visual Canvas board | `read_canvas` (when referencing existing boards) | `create_canvas` | Confirm cards, edges, and frames before writing |
 
 The complete tool-to-scope matrix is in [Tools and scopes](tools.md). Tool
 descriptions, input schemas, output schemas, annotations, and workflow recipes
@@ -56,6 +59,9 @@ limited to 100 values, and resolved only inside an authorized workspace:
   resource `projectId`
 - custom databases: recipe `use_case` IDs and existing `object_type` IDs/names
 - templates: IDs and titles for the `template_instantiation` prompt
+- visual authoring: `theme_mode` for `create-visual-artifact` and
+  `create-interactive-tool`, `theme` for `create-visual-deck`, and
+  `workspaceId` for `aurora://workspaces/{workspaceId}/guides/artifacts`
 
 When `hasMore` is true, narrow the typed fragment; do not treat the first
 bounded source page as an exhaustive selector list.
@@ -198,6 +204,37 @@ throughout the workflow and the server performs no external fetches.
 Decline, cancellation, stale source state, changed plan hash, expired plan,
 missing scopes, viewer role, E2EE, quota, or storage failure must stop the
 write. Re-analyze after source drift; never work around a failed-closed check.
+
+## Workflow: create visual artifacts, presentations, and canvases
+
+Use `create-visual-artifact`, `create-interactive-tool`, or `create-visual-deck`
+when the client supports MCP prompts, and read `aurora://guides/artifacts` (or
+`aurora://workspaces/{workspaceId}/guides/artifacts`) alongside
+`get_artifact_capabilities` before authoring visual objects.
+
+1. Check `get_artifact_capabilities` for the target workspace. When
+   `e2eeBlocked` is `true`, stop and explain that end-to-end encrypted workspaces
+   cannot accept server-side artifact, presentation, or canvas content writes.
+2. Design for Aurora's zero-egress sandbox (`connect-src 'none'`, no external
+   network access): never reference external CDN scripts, webfonts, remote
+   images, or `fetch()`/`WebSocket` calls. Use the 24 host CSS tokens
+   (`--content-bg`, `--surface`, `--border`, `--text-1`, `--accent`, etc.),
+   inline SVG, Aurora's bundled `runtime_libs` (`["charts"]`), and
+   `aurora-asset://<attachmentId>` URIs for uploaded workspace images.
+3. Choose the smallest matching tier: `static-design` (HTML + CSS + inline SVG
+   only; JavaScript is rejected) for visual cards, diagrams, or wireframes, and
+   `running-design` only when live controls or `window.aurora.saveState()`
+   `saved_state` persistence (max 64 KiB) are needed.
+4. For presentations, use Aurora's 14 typed layouts (`title`, `title-bullets`,
+   `title-body`, `two-columns`, `image`, `quote`, `section`, `chart`, `table`,
+   `diagram`, `kpi-grid`, `timeline`, `split-image`, `custom-html`) and 4 themes
+   (`aurora`, `midnight`, `paper`, `sunset`). Reserve `custom-html` slides for
+   visuals that typed layouts cannot express.
+5. Summarize the proposed title, tier/theme, frames or slide outline, and wait
+   for explicit user approval before calling `create_artifact`,
+   `update_artifact`, `create_presentation`, `update_presentation`, or
+   `create_canvas`. For updates, read the target with `get_object` first and
+   pass `expected_updated_at`.
 
 ## Known boundaries
 

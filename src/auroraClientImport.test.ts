@@ -22,12 +22,25 @@ test('import preflight and attachment upload use the narrow MCP routes and stabl
         e2ee: { enabled: false, importBlocked: false, reason: null },
         upload: { maxBytes: 67108864, mimePolicy: null, limitBytes: 1000, usedBytes: 0, remainingBytes: 1000 },
         storage: { available: true, backend: 'server-local' },
+        artifacts: {
+          supported: true,
+          e2eeBlocked: false,
+          tiers: ['static-design', 'running-design'],
+          themeModes: ['aurora', 'fixed'],
+          runtimeLibs: ['charts'],
+          maxFrames: 20,
+          themeTokens: ['--content-bg', '--surface'],
+          presentationLayouts: ['title', 'kpi-grid', 'custom-html'],
+          presentationThemes: ['aurora', 'midnight', 'paper', 'sunset'],
+          assetUriScheme: 'aurora-asset://',
+        },
       }))
       return
     }
     response.end(JSON.stringify({
       id: 'attachment-1', workspaceId: 'workspace-1', objectId: 'object-1', fileName: 'manual.pdf',
       mimeType: 'application/pdf', sizeBytes: 3, url: '/api/files/attachments/attachment-1/manual.pdf',
+      assetUri: 'aurora-asset://attachment-1',
     }))
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -36,11 +49,16 @@ test('import preflight and attachment upload use the narrow MCP routes and stabl
     resetAuroraClientForTests()
     const capability = await getAuroraImportCapabilities('workspace-1')
     assert.equal(capability.upload.maxBytes, 67108864)
+    assert.equal(capability.artifacts?.supported, true)
+    assert.equal(capability.artifacts?.e2eeBlocked, false)
+    assert.deepEqual(capability.artifacts?.runtimeLibs, ['charts'])
+    assert.equal(capability.artifacts?.assetUriScheme, 'aurora-asset://')
     const attachment = await uploadAuroraMcpAttachment({
       workspaceId: 'workspace-1', objectId: 'object-1', fileName: '../manual.pdf', mimeType: 'application/pdf',
       bytes: Buffer.from('pdf'), idempotencyKey: 'obsidian:stable-hash',
     })
     assert.equal(attachment.fileName, 'manual.pdf')
+    assert.equal(attachment.assetUri, 'aurora-asset://attachment-1')
     assert.deepEqual(requests.map((request) => [request.method, request.url]), [
       ['GET', '/api/mcp/workspaces/workspace-1/import-capabilities'],
       ['POST', '/api/mcp/workspaces/workspace-1/objects/object-1/attachments'],

@@ -7,7 +7,7 @@
  */
 import type { AuroraConnectionContext, ContentReadResult, GrantedWorkspace } from './contracts.js'
 import { AuroraApiError, ToolConflictError, ToolInputError, ToolNotFoundError } from './errors.js'
-import { auroraRoute, TASK_LIST_OBJECT_TYPE, TASK_LIST_PROPERTY_KEYS as LIST_KEYS, TASK_PROPERTY_KEYS as KEYS } from './auroraContract.js'
+import { auroraRoute, E2EE_MARKER, TASK_LIST_OBJECT_TYPE, TASK_LIST_PROPERTY_KEYS as LIST_KEYS, TASK_PROPERTY_KEYS as KEYS } from './auroraContract.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
 import type {
   CustomDatabaseTemplateDefault,
@@ -668,6 +668,19 @@ export async function setAuroraContentStable(
   await getAuroraClient().collection('content').create({ object_id: objectId, content_json: content })
 }
 
+export type AuroraArtifactCapabilities = {
+  supported: boolean
+  e2eeBlocked: boolean
+  tiers: string[]
+  themeModes: string[]
+  runtimeLibs: string[]
+  maxFrames: number
+  themeTokens: string[]
+  presentationLayouts: string[]
+  presentationThemes: string[]
+  assetUriScheme: string
+}
+
 export type AuroraImportCapabilities = {
   workspaceId: string
   role: string
@@ -675,6 +688,45 @@ export type AuroraImportCapabilities = {
   e2ee: { enabled: boolean; importBlocked: boolean; reason: string | null }
   upload: { maxBytes: number; mimePolicy: unknown; limitBytes: number; usedBytes: number; remainingBytes: number }
   storage: { available: boolean; backend: string }
+  artifacts?: AuroraArtifactCapabilities
+}
+
+function readStringList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) return null
+  return [...value]
+}
+
+function normalizeArtifactCapabilities(value: unknown): AuroraArtifactCapabilities | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid AuroraCloud artifact capability response')
+  const raw = value as Record<string, unknown>
+  const tiers = readStringList(raw['tiers'])
+  const themeModes = readStringList(raw['themeModes'])
+  const runtimeLibs = readStringList(raw['runtimeLibs'])
+  const themeTokens = readStringList(raw['themeTokens'])
+  const presentationLayouts = readStringList(raw['presentationLayouts'])
+  const presentationThemes = readStringList(raw['presentationThemes'])
+  if (
+    typeof raw['supported'] !== 'boolean'
+    || typeof raw['e2eeBlocked'] !== 'boolean'
+    || !tiers || !themeModes || !runtimeLibs || !themeTokens || !presentationLayouts || !presentationThemes
+    || typeof raw['maxFrames'] !== 'number' || !Number.isFinite(raw['maxFrames']) || raw['maxFrames'] < 1
+    || typeof raw['assetUriScheme'] !== 'string' || !raw['assetUriScheme'].trim()
+  ) {
+    throw new Error('Invalid AuroraCloud artifact capability response')
+  }
+  return {
+    supported: raw['supported'],
+    e2eeBlocked: raw['e2eeBlocked'],
+    tiers,
+    themeModes,
+    runtimeLibs,
+    maxFrames: Math.round(raw['maxFrames']),
+    themeTokens,
+    presentationLayouts,
+    presentationThemes,
+    assetUriScheme: raw['assetUriScheme'],
+  }
 }
 
 export async function getAuroraImportCapabilities(workspaceId: string): Promise<AuroraImportCapabilities> {
@@ -689,7 +741,11 @@ export async function getAuroraImportCapabilities(workspaceId: string): Promise<
     || !response.upload || typeof response.upload.maxBytes !== 'number' || typeof response.upload.remainingBytes !== 'number'
     || !response.storage || typeof response.storage.available !== 'boolean'
   ) throw new Error('Invalid AuroraCloud import capability response')
-  return response as AuroraImportCapabilities
+  const artifacts = normalizeArtifactCapabilities(response.artifacts)
+  return {
+    ...(response as AuroraImportCapabilities),
+    ...(artifacts ? { artifacts } : {}),
+  }
 }
 
 export type AuroraAttachmentUpload = {
@@ -700,6 +756,7 @@ export type AuroraAttachmentUpload = {
   mimeType: string
   sizeBytes: number
   url: string
+  assetUri?: string
 }
 
 export async function uploadAuroraMcpAttachment(input: {
@@ -721,6 +778,7 @@ export async function uploadAuroraMcpAttachment(input: {
     response.workspaceId !== input.workspaceId || response.objectId !== input.objectId
     || typeof response.id !== 'string' || typeof response.fileName !== 'string'
     || typeof response.mimeType !== 'string' || response.sizeBytes !== input.bytes.length || typeof response.url !== 'string'
+    || (response.assetUri !== undefined && typeof response.assetUri !== 'string')
   ) throw new Error('Invalid AuroraCloud attachment upload response')
   return response as AuroraAttachmentUpload
 }
@@ -808,7 +866,13 @@ export async function restoreObject(id: string, workspaceId: string): Promise<bo
 export const E2EE_LOCKED_SENTINEL = '<<E2EE_LOCKED>>'
 
 function isE2eeEncryptedPayload(json: unknown): boolean {
-  return typeof json === 'string' && (json.startsWith('v1:') || json.startsWith('v2:'))
+  if (typeof json === 'string') {
+    return json.startsWith('v1:') || json.startsWith('v2:') || json.startsWith(E2EE_MARKER)
+  }
+  return Boolean(json)
+    && typeof json === 'object'
+    && !Array.isArray(json)
+    && typeof (json as Record<string, unknown>)[E2EE_MARKER] === 'string'
 }
 
 /**
@@ -837,7 +901,7 @@ export async function getContent(objectId: string, workspaceId: string): Promise
     if (!r) return { availability: 'empty', text: null }
     const json = r['content_json']
     if (!json) return { availability: 'empty', text: null }
-    if (typeof json === 'string' && (json.startsWith('v1:') || json.startsWith('v2:'))) {
+    if (isE2eeEncryptedPayload(json)) {
       return { availability: 'encrypted_locked', text: null }
     }
     const text = extractTextFromDoc(typeof json === 'string' ? JSON.parse(json) : json)
@@ -869,10 +933,10 @@ export async function getContentJson(objectId: string, workspaceId: string): Pro
   if (!r) return null
   const json = r['content_json']
   if (!json) return null
+  if (isE2eeEncryptedPayload(json)) {
+    throw new ToolInputError('Object content is end-to-end encrypted and cannot be modified by the MCP server')
+  }
   if (typeof json === 'string') {
-    if (json.startsWith('v1:') || json.startsWith('v2:')) {
-      throw new ToolInputError('Object content is end-to-end encrypted and cannot be modified by the MCP server')
-    }
     return JSON.parse(json) as Record<string, unknown>
   }
   return json as Record<string, unknown>
@@ -1643,6 +1707,40 @@ function mapObject(r: Record<string, unknown>): AuroraObjectRecord {
 }
 
 function extractTextFromDoc(doc: Record<string, unknown>): string {
+  if (doc['type'] === 'artifact') {
+    const tier = typeof doc['tier'] === 'string' ? doc['tier'] : 'static-design'
+    const kind = typeof doc['kind'] === 'string' ? doc['kind'] : 'artifact'
+    const themeMode = typeof doc['themeMode'] === 'string' ? doc['themeMode'] : 'aurora'
+    const frames = Array.isArray(doc['frames']) ? doc['frames'].filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === 'object') : []
+    const lines = [
+      `Artifact (tier: ${tier}, kind: ${kind}, themeMode: ${themeMode})`,
+      `Frames (${frames.length}): ${frames.map((frame, index) => `${String(frame['id'] ?? `frame-${index + 1}`)} (${String(frame['title'] ?? `Frame ${index + 1}`)})`).join(', ')}`,
+    ]
+    if (typeof doc['css'] === 'string' && doc['css'].trim()) {
+      lines.push('', '```css', doc['css'].slice(0, 800), '```')
+    }
+    for (const frame of frames.slice(0, 2)) {
+      const html = typeof frame['html'] === 'string' ? frame['html'] : ''
+      lines.push('', `Frame ${String(frame['id'] ?? '')}:`, '```html', html.slice(0, 1200), '```')
+    }
+    const full = lines.join('\n')
+    return full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
+  }
+  if (doc['type'] === 'presentation') {
+    const theme = typeof doc['theme'] === 'string' ? doc['theme'] : 'aurora'
+    const slides = Array.isArray(doc['slides']) ? doc['slides'].filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === 'object') : []
+    const lines = [
+      `Presentation (theme: ${theme}, slides: ${slides.length})`,
+      ...slides.map((slide, index) => {
+        const id = typeof slide['id'] === 'string' ? slide['id'] : `slide-${index + 1}`
+        const layout = typeof slide['layout'] === 'string' ? slide['layout'] : 'title-body'
+        const title = typeof slide['title'] === 'string' && slide['title'].trim() ? `: ${slide['title'].trim()}` : ''
+        return `- Slide ${index + 1} [${id}] (${layout})${title}`
+      }),
+    ]
+    const full = lines.join('\n')
+    return full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
+  }
   const parts: string[] = []
   function walk(node: Record<string, unknown>) {
     if (typeof node['text'] === 'string') parts.push(node['text'])
