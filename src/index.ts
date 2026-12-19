@@ -32,9 +32,19 @@ import { createAuroraMcpServer } from './server.js'
 import { resolveToolSelection, type ToolSelection } from './toolSelection.js'
 
 async function main() {
-  if (process.argv[2] === 'doctor') {
+  const args = process.argv.slice(2)
+  if (args.length === 1 && args[0] === 'doctor') {
     process.exitCode = await runDoctorCli()
     return
+  }
+  if (args.length === 2 && args[0] === 'serve' && args[1] === '--http') {
+    const { startRemoteMcpHttpServerFromEnv } = await import('./http.js')
+    await startRemoteMcpHttpServerFromEnv()
+    return
+  }
+  if (args.length > 0) {
+    process.stderr.write('Usage: aurora-mcp [doctor | serve --http]\n')
+    process.exit(1)
   }
 
   let toolSelection: ToolSelection

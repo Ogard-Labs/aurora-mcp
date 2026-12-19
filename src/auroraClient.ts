@@ -5,6 +5,7 @@
  * Legacy credentials verify membership in their configured default workspace.
  * Tool execution resolves a granted or verified workspace before data access.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { AuroraConnectionContext, Availability, ContentReadResult, GrantedWorkspace } from './contracts.js'
 import { AuroraApiError, ToolConflictError, ToolInputError, ToolNotFoundError } from './errors.js'
 import {
@@ -236,7 +237,7 @@ type BackendCollection = {
   authWithPassword?(email: string, password: string): Promise<{ record: Record<string, unknown>; token: string }>
 }
 
-type BackendClient = {
+export type BackendClient = {
   authStore: BackendAuthStore
   filter(template: string, params: Record<string, unknown>): string
   collection(name: string): BackendCollection
@@ -246,9 +247,24 @@ type BackendClient = {
   ): Promise<T>
 }
 
-// ── Singleton backend instance ───────────────────────────────────────────────
+export type IsolatedAuroraClientOptions = {
+  apiUrl: string
+  token: string
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+}
+
+type AuroraCloudClientOptions = {
+  rejectRedirects?: boolean
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+  disablePasswordAuth?: boolean
+}
+
+// ── Singleton backend instance & per-request isolation ───────────────────────
 
 let _client: BackendClient | null = null
+const requestClientStorage = new AsyncLocalStorage<{ client: BackendClient | null }>()
 
 export function resetAuroraClientForTests(): void {
   if (process.env['NODE_ENV'] !== 'test') {
@@ -257,7 +273,36 @@ export function resetAuroraClientForTests(): void {
   _client = null
 }
 
+export function createIsolatedAuroraClient(options: IsolatedAuroraClientOptions): BackendClient {
+  const baseUrl = options.apiUrl.trim().replace(/\/+$/, '')
+  if (!baseUrl) throw new Error('AuroraCloud API URL is required')
+  if (!options.token.startsWith('aur_mcp_client_') || options.token.length <= 'aur_mcp_client_'.length) {
+    throw new Error('Isolated remote AuroraCloud client requires an aur_mcp_client_ credential')
+  }
+  const client = createAuroraCloudClient(baseUrl, {
+    rejectRedirects: true,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    disablePasswordAuth: true,
+  })
+  client.authStore.save(options.token, null)
+  return client
+}
+
+export function runWithIsolatedAuroraClient<T>(client: BackendClient, fn: () => T): T {
+  return requestClientStorage.run({ client }, fn)
+}
+
+export function runWithoutAmbientAuroraClient<T>(fn: () => T): T {
+  return requestClientStorage.run({ client: null }, fn)
+}
+
 export function getAuroraClient(): BackendClient {
+  const scoped = requestClientStorage.getStore()
+  if (scoped) {
+    if (!scoped.client) throw new Error('Ambient AuroraCloud client is disabled in isolated remote mode')
+    return scoped.client
+  }
   if (_client) return _client
   _client = createAuroraCloudClient(getAuroraApiUrl())
   return _client
@@ -2432,7 +2477,7 @@ async function ensureAuthRecord(): Promise<void> {
   client.authStore.save(client.authStore.token, response.user)
 }
 
-function createAuroraCloudClient(baseUrl: string): BackendClient {
+function createAuroraCloudClient(baseUrl: string, clientOptions: AuroraCloudClientOptions = {}): BackendClient {
   const authStore: BackendAuthStore = {
     token: '',
     record: null,
@@ -2441,6 +2486,7 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
       this.record = record
     },
   }
+  const fetchFn = clientOptions.fetchImpl ?? fetch
 
   const filter = (template: string, params: Record<string, unknown>): string =>
     template.replace(/\{:(\w+)\}/g, (_match, key: string) => {
@@ -2463,7 +2509,7 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
     const normalizedPath = path.startsWith('/') ? path : `/${path}`
     const safePath = sanitizeRequestPath(normalizedPath)
     const requestBody = options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body))
-    const timeoutMs = readRequestTimeoutMs()
+    const timeoutMs = clientOptions.timeoutMs ?? readRequestTimeoutMs()
     const maxRetries = readMaxRetries()
     const safeToRetry = isSafeToRetryRequest({ method, headers, rawBody: options.rawBody, retry: options.retry })
 
@@ -2471,11 +2517,12 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
       async ({ attemptTimeoutMs }) => {
         let response: Response
         try {
-          response = await fetch(`${baseUrl}${normalizedPath}`, {
+          response = await fetchFn(`${baseUrl}${normalizedPath}`, {
             method,
             headers,
             body: requestBody,
             signal: attemptTimeoutMs > 0 ? AbortSignal.timeout(attemptTimeoutMs) : undefined,
+            ...(clientOptions.rejectRedirects ? { redirect: 'manual' as const } : {}),
           })
         } catch (error) {
           if (error instanceof Error && error.name === 'TimeoutError') {
@@ -2495,6 +2542,18 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
               'network_error',
               error instanceof Error ? error.message : 'Network request failed',
             ),
+          }
+        }
+
+        if (
+          clientOptions.rejectRedirects
+          && (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400))
+        ) {
+          return {
+            ok: false,
+            status: response.status || 302,
+            retryAfterMs: null,
+            error: new AuroraApiError(0, 'network_error', 'AuroraCloud API redirected unexpectedly'),
           }
         }
 
@@ -2523,6 +2582,15 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
         try {
           return { ok: true, status: response.status, value: await response.json() as T }
         } catch (error) {
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
+            return {
+              ok: false,
+              status: isReadMethod ? 'timeout' : response.status,
+              retryAfterMs: null,
+              error: new AuroraApiError(0, 'timeout', `Request timed out after ${attemptTimeoutMs}ms`),
+            }
+          }
           return { ok: false, status: response.status, retryAfterMs: null, error }
         }
       },
@@ -2596,14 +2664,18 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
         body: data,
       })
     },
-    async authWithPassword(email: string, password: string) {
-      const result = await request<{ user: Record<string, unknown>; accessToken: string }>(
-        auroraRoute('authLogin'),
-        { method: 'POST', body: { email, password } },
-      )
-      authStore.save(result.accessToken, result.user)
-      return { record: result.user, token: result.accessToken }
-    },
+    ...(clientOptions.disablePasswordAuth
+      ? {}
+      : {
+          async authWithPassword(email: string, password: string) {
+            const result = await request<{ user: Record<string, unknown>; accessToken: string }>(
+              auroraRoute('authLogin'),
+              { method: 'POST', body: { email, password } },
+            )
+            authStore.save(result.accessToken, result.user)
+            return { record: result.user, token: result.accessToken }
+          },
+        }),
   })
 
   return { authStore, filter, collection, request }

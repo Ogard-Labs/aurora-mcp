@@ -34,11 +34,19 @@ never replace — AuroraCloud token scopes and role checks.
 
 ## Transport boundary
 
-The package runs locally over stdio. It does not listen on a network port and
-Aurora does not currently offer a hosted HTTP, SSE, WebSocket, or OAuth MCP
-endpoint. The local process speaks MCP 2026-07-28 and still serves 2025-era
+By default, the package runs locally over stdio and does not listen on a
+network port. The local process speaks MCP 2026-07-28 and still serves 2025-era
 stdio clients. `https://api.aurora.ink` is the AuroraCloud REST API used by
 the local process, not an MCP endpoint.
+
+The repository also includes an opt-in stateless Streamable HTTP resource
+server (`aurora-mcp serve --http`, disabled by default) for both Aurora-hosted
+and self-hosted deployments. It requires an AuroraCloud OAuth 2.1 Authorization
+Server (tracked separately in AuroraCloud) and is not a live hosted service
+until that rollout and deployment complete. Remote HTTP mode disables local
+Obsidian vault access, local disk persistence, and server-global tokens, and
+isolates every request with a short-lived exchanged `aur_mcp_client_`
+credential for one grant. See [Remote Streamable HTTP](remote-http.md).
 
 Do not expose the stdio process through a network proxy or paste its credential
 into an arbitrary hosted agent service.

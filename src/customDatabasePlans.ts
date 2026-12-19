@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstat, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -14,8 +15,17 @@ import {
 const PLAN_STORE = new Map<string, CustomDatabasePlan>()
 const PLAN_MAX_BYTES = 1 * 1024 * 1024
 const PLAN_STORE_LIMIT = 100
+const planScopeStorage = new AsyncLocalStorage<{ principalKey: string; allowDiskPersistence: boolean }>()
+
+export function runWithCustomDatabasePlanIsolation<T>(principalKey: string, fn: () => T): T {
+  const normalized = principalKey.trim()
+  if (!normalized) throw new Error('Custom database plan isolation requires a non-empty principal key')
+  return planScopeStorage.run({ principalKey: normalized, allowDiskPersistence: false }, fn)
+}
 
 function planKey(workspaceId: string, planId: string): string {
+  const scope = planScopeStorage.getStore()
+  if (scope) return `remote:${scope.principalKey}:${workspaceId}:${planId}`
   return `${workspaceId}:${planId}`
 }
 
@@ -78,6 +88,7 @@ export async function writeCustomDatabasePlan(
   env: Record<string, string | undefined> = process.env,
 ): Promise<string | null> {
   storeCustomDatabasePlan(plan)
+  if (planScopeStorage.getStore()?.allowDiskPersistence === false) return null
   if (!mcpStatePersistenceEnabled(env)) return null
   const serialized = `${JSON.stringify(plan, null, 2)}\n`
   return writeMcpStateFile(resolveMcpStateDir(env), planFileName(plan.planId), serialized, PLAN_MAX_BYTES)
@@ -90,6 +101,7 @@ export async function readCustomDatabasePlan(
 ): Promise<CustomDatabasePlan | null> {
   const memory = getStoredCustomDatabasePlan(workspaceId, planId)
   if (memory) return memory
+  if (planScopeStorage.getStore()?.allowDiskPersistence === false) return null
   if (!isPersistedPlanId(planId)) return null
   if (!mcpStatePersistenceEnabled(env) && !env['AURORA_MCP_STATE_DIR']?.trim()) return null
   const file = path.join(resolveMcpStateDir(env), planFileName(planId))

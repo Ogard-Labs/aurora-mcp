@@ -35,6 +35,17 @@ import { buildObsidianConsentElicitation, ObsidianElicitationRequired } from './
 const LIST_CACHE = { ttlMs: 300_000, cacheScope: 'private' as const }
 const READ_CACHE = { ttlMs: 0, cacheScope: 'private' as const }
 
+export const REMOTE_HTTP_DISABLED_TOOLS: ReadonlySet<string> = new Set([
+  'analyze_obsidian_vault',
+  'get_obsidian_import_plan',
+  'import_obsidian_vault',
+  'get_obsidian_import_status',
+])
+
+export const REMOTE_HTTP_DISABLED_PROMPTS: ReadonlySet<string> = new Set([
+  'obsidian_import',
+])
+
 function clientSupportsFormElicitation(ctx: ServerContext, server: Server): boolean {
   const envelope = ctx.mcpReq.envelope as { clientCapabilities?: { elicitation?: { form?: unknown } } } | undefined
   const elicitation = envelope?.clientCapabilities?.elicitation ?? server.getClientCapabilities()?.elicitation
@@ -59,18 +70,33 @@ function loggingSessionKey(ctx: ServerContext): string | undefined {
 export type AuroraMcpServerOptions = {
   toolSelection?: ToolSelection
   env?: Record<string, string | undefined>
+  /**
+   * Enable remote Streamable HTTP server restrictions: hides and refuses local
+   * filesystem/Obsidian tools and prompts, disables form elicitation for local
+   * vault imports, and pins the server to the single per-request verified grant.
+   */
+  remoteHttp?: boolean
 }
 
 export function createAuroraMcpServer(
   context: AuroraConnectionContext,
   options: AuroraMcpServerOptions = {},
 ): Server {
+  const remoteHttp = options.remoteHttp === true
   const toolSelection = options.toolSelection ?? resolveToolSelection(options.env ?? process.env)
+  const rawInstructions = getAuroraServerInstructions(toolSelection)
+  const instructions = remoteHttp
+    ? rawInstructions
+        .split('\n')
+        .filter((line) => !line.startsWith('For Obsidian,'))
+        .join('\n')
+    : rawInstructions
+
   const server = new Server(
     { name: 'auroradocs-mcp', version: SERVER_VERSION },
     {
       capabilities: { tools: {}, prompts: {}, resources: {}, completions: {}, logging: {} },
-      instructions: getAuroraServerInstructions(toolSelection),
+      instructions,
       cacheHints: {
         'tools/list': LIST_CACHE,
         'prompts/list': LIST_CACHE,
@@ -112,16 +138,28 @@ export function createAuroraMcpServer(
       }).catch(() => undefined)
     }, run)
 
-  const refreshClientGrants = context.kind === 'client'
+  const refreshClientGrants = !remoteHttp && context.kind === 'client'
     ? () => listGrantedWorkspaces()
     : undefined
 
-  server.setRequestHandler('tools/list', async (_request, ctx) => withCacheHint({
-    tools: filterToolDefinitions(getToolDefinitions(), toolSelection),
-  }, ctx, LIST_CACHE))
+  server.setRequestHandler('tools/list', async (_request, ctx) => {
+    const selected = filterToolDefinitions(getToolDefinitions(), toolSelection)
+    return withCacheHint({
+      tools: remoteHttp
+        ? selected.filter((tool) => !REMOTE_HTTP_DISABLED_TOOLS.has(tool.name))
+        : selected,
+    }, ctx, LIST_CACHE)
+  })
 
   server.setRequestHandler('completion/complete', async (request, ctx) => withMcpLogging(ctx, async () => {
     try {
+      if (
+        remoteHttp
+        && request.params.ref.type === 'ref/prompt'
+        && REMOTE_HTTP_DISABLED_PROMPTS.has(request.params.ref.name)
+      ) {
+        throw new ToolInputError('Unknown Aurora prompt completion reference')
+      }
       return await completeAuroraArgument(request.params, context)
     } catch (error) {
       if (error instanceof ToolInputError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message)
@@ -131,7 +169,18 @@ export function createAuroraMcpServer(
 
   server.setRequestHandler('tools/call', async (request, ctx) => withMcpLogging(ctx, async () => {
     const { name, arguments: args } = request.params
-    const formElicitation = clientSupportsFormElicitation(ctx, server)
+    if (remoteHttp && REMOTE_HTTP_DISABLED_TOOLS.has(name)) {
+      return server.projectCallToolResult(
+        toMcpToolCallResult({
+          type: 'error',
+          code: 'permission_denied',
+          message: 'Local file access and Obsidian import tools are unavailable over remote HTTP.',
+          retryable: false,
+        }),
+        undefined,
+      )
+    }
+    const formElicitation = !remoteHttp && clientSupportsFormElicitation(ctx, server)
     const progressToken = ctx.mcpReq._meta?.progressToken
     try {
       const result = await executeToolCall(name, (args ?? {}) as Record<string, unknown>, context, {
@@ -178,11 +227,16 @@ export function createAuroraMcpServer(
   }))
 
   server.setRequestHandler('prompts/list', async (_request, ctx) => withCacheHint({
-    prompts: getAuroraPromptDefinitions(),
+    prompts: remoteHttp
+      ? getAuroraPromptDefinitions().filter((prompt) => !REMOTE_HTTP_DISABLED_PROMPTS.has(prompt.name))
+      : getAuroraPromptDefinitions(),
   }, ctx, LIST_CACHE))
 
   server.setRequestHandler('prompts/get', async (request) => {
     try {
+      if (remoteHttp && REMOTE_HTTP_DISABLED_PROMPTS.has(request.params.name)) {
+        throw new ToolInputError('Unknown Aurora prompt')
+      }
       return getAuroraPrompt(request.params.name, request.params.arguments ?? {})
     } catch (error) {
       if (error instanceof ToolInputError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message)
