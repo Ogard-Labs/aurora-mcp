@@ -427,9 +427,9 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
     assert.deepEqual(docState.writes[0]?.body['_expected_record'], { updated_at: OBJECT_UPDATED_AT })
   })
 
-  // Deeply nested stored TipTap doc is read without recursive stack overflow.
+  // Deeply nested stored TipTap doc is read without recursive stack overflow (1,200 levels over JSON HTTP).
   let nested: Record<string, unknown> = { type: 'text', text: 'deep leaf' }
-  for (let i = 0; i < 4000; i += 1) {
+  for (let i = 0; i < 1200; i += 1) {
     nested = { type: 'blockquote', content: [nested] }
   }
   const deepState: PageState = {

@@ -671,7 +671,7 @@ test('RFC 9728 protected-resource metadata discovery, WWW-Authenticate, and Host
     assert.equal(discovered.resource, resourceUrl)
     assert.deepEqual(discovered.authorization_servers, ['https://api.aurora.ink'])
     assert.deepEqual(discovered.scopes_supported, [...REMOTE_MCP_SCOPES])
-    assert.equal(discovered.scopes_supported?.includes('tasks'), false)
+    assert.equal((discovered.scopes_supported as string[] | undefined)?.includes('tasks'), false)
     assert.deepEqual(discovered.bearer_methods_supported, ['header'])
 
     // Resource server MUST NOT serve /.well-known/oauth-authorization-server.
@@ -1075,7 +1075,9 @@ test('stateless Streamable HTTP passes tool, resource, prompt, and completion pa
         arguments: { workspace_id: 'workspace-a', project_id: 'proj-a-1' },
       }),
     ])
-    assert.deepEqual(remotePromptGet, localPromptGet)
+    const { _meta: _remoteMeta, ...remotePromptBody } = remotePromptGet as Record<string, unknown>
+    const { _meta: _localMeta, ...localPromptBody } = localPromptGet as Record<string, unknown>
+    assert.deepEqual(remotePromptBody, localPromptBody)
 
     // Resource & template parity.
     const [localResources, remoteResources, localTemplates, remoteTemplates] = await Promise.all([

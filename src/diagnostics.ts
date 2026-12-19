@@ -54,7 +54,7 @@ const SENSITIVE_KEY_PATTERN =
   /^(?:authorization|token|access_?token|refresh_?token|id_?token|api_?token|api_?key|password|secret|client_?secret|resource_?server_?secret|code_?verifier|code_?challenge|authorization_?code|state|email|mail|cookie|set-cookie|body|rawbody|content|content_json|plaintext|snippet|title|description|query|filter|q|upstreammessage|value_text|value_ref|value_num|value_date|value_bool)$/i
 
 const AURORA_SECRET_TOKEN_PATTERN =
-  /\b(?:aur_mcp_(?:client_|rs_)?|aur_oauth_(?:mcp_|rt_|code_|req_))[A-Za-z0-9._-]+/gi
+  /\b(?:aur_mcp_client_|aur_mcp_rs_|aur_oauth_mcp_|aur_oauth_rt_|aur_oauth_code_|aur_oauth_req_|aur_mcp_(?!client_\b|rs_\b))[A-Za-z0-9_-][A-Za-z0-9._-]*/gi
 
 const AURORA_SECRET_SEGMENT_PATTERN =
   /\b(?:aur_mcp_(?:client_|rs_)?|aur_oauth_(?:mcp_|rt_|code_|req_))/i

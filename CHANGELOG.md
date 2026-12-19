@@ -32,6 +32,32 @@ All notable changes to this project are documented in this file.
   `scripts/docsContract.test.mjs` checks the pinned package version across
   every install snippet and link.
 
+- Cursor pagination, bounded reads, and unified cursors (#53). List, search,
+  and task tools share snapshot-pinned cursor pagination past 50 results via
+  AuroraCloud search and `read:objects` title-search pagination, and
+  `get_object` adds `max_chars`, `offset`, `section`, and `fields` selection
+  compatible with both plain text and Markdown output.
+
+- Knowledge index health, reindex, and read context (#54, #61). Added
+  `wiki_health`, `wiki_reindex`, `list_backlinks`, `list_comments`,
+  `list_saved_views`, and `run_saved_view` with E2EE and teamspace safety.
+
+- Quick capture and Markdown authoring (#55, #56). Added `quick_add_task`,
+  `create_tasks`, and guarded `append_to_daily_note`, plus `format: "markdown"`
+  input/output across `get_object`, `set_content`, `update_object`, and
+  `append_block` with non-doc and optimistic-revision protection.
+
+- Bounded retries, redacted diagnostics, and `aurora-mcp doctor` (#57, #58).
+  Safe requests retry on `429`/`5xx` within a deadline honoring `Retry-After`
+  without duplicating user writes; MCP `logging`, `AURORA_MCP_DEBUG=1`, and
+  `aurora-mcp doctor` redact all Aurora and OAuth token prefixes and secrets.
+
+- Opt-in remote Streamable HTTP transport with AuroraCloud OAuth 2.1 (#60).
+  Supports both Aurora-hosted and self-hosted MCP deployments with protected
+  resource metadata discovery, per-tool scope enforcement, toolset/read-only
+  filtering, and per-client isolation; disabled by default
+  (`AURORA_MCP_HTTP_ENABLED=false`).
+
 - AuroraCloud drift guard (#49). Every AuroraCloud data shape the server
   relies on now lives in one contract file, `src/auroraContract.ts`, with the
   auroradocs file and source text that define it. `scripts/auroraDrift.mjs`
