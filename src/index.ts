@@ -13,21 +13,30 @@
  *   - No cross-workspace or cross-user data leakage is possible.
  *
  * Environment variables:
- *   AURORA_WORKSPACE_ID  Required default workspace for legacy credentials
- *   AURORA_API_URL       AuroraCloud API URL, e.g. http://127.0.0.1:3000
- *   AURORA_API_TOKEN     AuroraCloud bearer token (`aur_mcp_client_...` recommended)
- *   AURORA_API_EMAIL     AuroraCloud user email (legacy/dev fallback)
- *   AURORA_API_PASSWORD  AuroraCloud user password (legacy/dev fallback)
+ *   AURORA_WORKSPACE_ID       Required default workspace for legacy credentials
+ *   AURORA_API_URL            AuroraCloud API URL, e.g. http://127.0.0.1:3000
+ *   AURORA_API_TOKEN          AuroraCloud bearer token (`aur_mcp_client_...` recommended)
+ *   AURORA_REQUEST_TIMEOUT_MS Request timeout budget in ms (default 30000, 0 disables)
+ *   AURORA_MAX_RETRIES        Safe retry count (default 2, 0 disables, max 5)
+ *   AURORA_MCP_DEBUG          Set to 1 to log redacted AuroraCloud request lines to stderr
+ *   AURORA_API_EMAIL          AuroraCloud user email (legacy/dev fallback)
+ *   AURORA_API_PASSWORD       AuroraCloud user password (legacy/dev fallback)
  *   AURORA_MCP_TOOLSETS  Optional comma-separated toolsets to expose (default: all)
  *   AURORA_MCP_READ_ONLY Set to 1/true to hide and refuse all write tools
  */
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import { authenticate } from './auroraClient.js'
+import { runDoctorCli } from './doctor.js'
 import { startupAuthFailureMessage } from './errors.js'
 import { createAuroraMcpServer } from './server.js'
 import { resolveToolSelection, type ToolSelection } from './toolSelection.js'
 
 async function main() {
+  if (process.argv[2] === 'doctor') {
+    process.exitCode = await runDoctorCli()
+    return
+  }
+
   let toolSelection: ToolSelection
   try {
     toolSelection = resolveToolSelection(process.env)

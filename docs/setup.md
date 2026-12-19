@@ -65,6 +65,9 @@ Every new client entry provides these values:
 | `AURORA_API_TOKEN` | the one-time `aur_mcp_client_` credential |
 | `AURORA_MCP_TOOLSETS` | Optional comma-separated toolset list (`core`, `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`, `obsidian`, `artifacts`, `meta`); leave empty for all toolsets |
 | `AURORA_MCP_READ_ONLY` | Optional `1` (or `true`) to hide every write tool and refuse write calls; defaults to `0` |
+| `AURORA_REQUEST_TIMEOUT_MS` | Optional per-request timeout budget in milliseconds (default `30000`, `0` disables) |
+| `AURORA_MAX_RETRIES` | Optional safe retry count for transient `429`/`502`/`503`/`504`/timeout/network errors (default `2`, `0` disables, max `5`) |
+| `AURORA_MCP_DEBUG` | Optional; set `1` to log one redacted stderr line per AuroraCloud request (no tokens, emails, query values, or content) |
 
 For the `0.4.0` Obsidian importer, add these only after backing up the source
 vault and choosing a test destination:
@@ -297,7 +300,8 @@ The optional development smoke test accepts either mode. Set
 workspace discovery without guessing a project. If a client has multiple
 grants, also set `AURORA_SMOKE_WORKSPACE_ID` when testing a project.
 
-If the process does not start or no tools appear, use
+If the process does not start or no tools appear, run
+`npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` and use
 [Troubleshooting](troubleshooting.md). Do not paste the token into logs.
 
 After verification, give the connected assistant the packaged

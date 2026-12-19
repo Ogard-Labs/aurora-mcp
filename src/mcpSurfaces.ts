@@ -26,6 +26,7 @@ import {
   type AuroraImportCapabilities,
 } from './auroraClient.js'
 import { CUSTOM_DATABASE_RECIPES } from './customDatabases.js'
+import { emitDiagnosticLog } from './diagnostics.js'
 import { ToolInputError } from './errors.js'
 import { getProjectContext } from './projectContext.js'
 import {
@@ -576,7 +577,16 @@ export async function readAuroraResource(
         : null
     let capabilities: AuroraImportCapabilities | null = null
     if (singleWorkspaceId) {
-      capabilities = await getAuroraImportCapabilities(singleWorkspaceId).catch(() => null)
+      capabilities = await getAuroraImportCapabilities(singleWorkspaceId).catch(() => {
+        emitDiagnosticLog({
+          level: 'warning',
+          logger: 'aurora-mcp.fallback',
+          event: 'artifacts_guide_fallback',
+          message: 'Live workspace capabilities unavailable; serving generic artifacts guide.',
+          details: { area: 'artifacts_guide' },
+        })
+        return null
+      })
     }
     return {
       contents: [{ uri, mimeType: 'text/markdown', text: renderArtifactsGuideMarkdown(capabilities) }],

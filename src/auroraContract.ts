@@ -142,8 +142,10 @@ export const AURORA_ASSET_URI_SCHEME = 'aurora-asset://'
 
 /** AuroraCloud routes the server calls outside the collections API. */
 export const AURORA_ROUTES = {
+  apiHealth: '/health',
   mcpWorkspaces: '/api/mcp/workspaces',
   importCapabilities: '/api/mcp/workspaces/:workspaceId/import-capabilities',
+  knowledgeHealth: '/api/knowledge/workspaces/:workspaceId/health',
   knowledgeSearch: '/api/knowledge/workspaces/:workspaceId/search',
   knowledgeObject: '/api/knowledge/workspaces/:workspaceId/objects/:objectId',
   knowledgeRelated: '/api/knowledge/workspaces/:workspaceId/related/:objectId',
@@ -338,6 +340,14 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     usedBy: ['src/auroraClient.ts'],
   },
   {
+    id: 'route-api-health',
+    what: 'API health route',
+    value: AURORA_ROUTES.apiHealth,
+    file: 'apps/api/src/routes/health.ts',
+    source: `app.get('${AURORA_ROUTES.apiHealth}', async (_request, reply) => {`,
+    usedBy: ['src/doctor.ts'],
+  },
+  {
     id: 'route-import-capabilities',
     what: 'import capabilities route',
     value: AURORA_ROUTES.importCapabilities,
@@ -345,13 +355,13 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     source: `'${AURORA_ROUTES.importCapabilities}'`,
     usedBy: ['src/auroraClient.ts'],
   },
-  ...(['knowledgeSearch', 'knowledgeObject', 'knowledgeRelated', 'knowledgeRecent'] as const).map((name): AuroraContractEntry => ({
+  ...(['knowledgeHealth', 'knowledgeSearch', 'knowledgeObject', 'knowledgeRelated', 'knowledgeRecent'] as const).map((name): AuroraContractEntry => ({
     id: `route-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
     what: `knowledge route ${AURORA_ROUTES[name]}`,
     value: AURORA_ROUTES[name],
     file: 'apps/api/src/routes/knowledge.ts',
     source: `'${AURORA_ROUTES[name]}'] as const`,
-    usedBy: ['src/auroraClient.ts'],
+    usedBy: name === 'knowledgeHealth' ? ['src/auroraClient.ts', 'src/doctor.ts'] : ['src/auroraClient.ts'],
   })),
   {
     id: 'knowledge-response-items',

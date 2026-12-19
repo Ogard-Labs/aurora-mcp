@@ -196,7 +196,26 @@ test('public docs use only the canonical scoped npm package', async () => {
 
   assert.match(docs, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0/)
   assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp@/)
+  assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp\s+doctor/)
   assert.doesNotMatch(docs, /npx -y auroradocs-mcp(?:@|\s|`)/)
+})
+
+test('troubleshooting starts with doctor using the canonical package name and documents debug and retries', async () => {
+  const troubleshooting = await readFile(new URL('../docs/troubleshooting.md', import.meta.url), 'utf8')
+  const opening = troubleshooting.split('\n').slice(0, 6).join('\n')
+
+  assert.match(opening, /npx @ogard-labs\/aurora-mcp doctor/)
+  assert.match(opening, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0 doctor/)
+  for (const text of [
+    'AURORA_MCP_DEBUG=1',
+    'AURORA_MAX_RETRIES',
+    'AURORA_REQUEST_TIMEOUT_MS',
+    'logging/setLevel',
+    'notifications/message',
+    'Retry-After',
+  ]) {
+    assert.ok(troubleshooting.includes(text), `docs/troubleshooting.md is missing required text: ${text}`)
+  }
 })
 
 test('public docs distinguish search scopes and role-specific emergency revocation', async () => {

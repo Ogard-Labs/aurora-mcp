@@ -102,6 +102,7 @@ import {
   buildPresentationContent,
 } from './visualAuthoring.js'
 import { ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
+import { emitDiagnosticLog } from './diagnostics.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
 import { getProjectContext, listProjectChanges } from './projectContext.js'
 import {
@@ -1185,7 +1186,17 @@ async function executeToolCallUnsafe(
         const nextOffset = offset + page.length
         const notes: string[] = []
         if (tasks.length >= PLANNING_TASKS_MAX) notes.push(`Only the ${PLANNING_TASKS_MAX} most recently updated tasks are searched.`)
-        if (matching.some((row) => row.encrypted_fields?.length)) notes.push('Some values are end-to-end encrypted and are not shown (see encrypted_fields). Filters never match them.')
+        const encryptedFields = [...new Set(matching.flatMap((row) => row.encrypted_fields ?? []))]
+        if (encryptedFields.length > 0) {
+          notes.push('Some values are end-to-end encrypted and are not shown (see encrypted_fields). Filters never match them.')
+          emitDiagnosticLog({
+            level: 'warning',
+            logger: 'aurora-mcp.e2ee',
+            event: 'encrypted_values_skipped',
+            message: 'Withheld end-to-end encrypted task fields.',
+            details: { area: 'tasks', fields: encryptedFields },
+          })
+        }
         return {
           type: 'tasks',
           tasks: page,
@@ -1236,6 +1247,15 @@ async function executeToolCallUnsafe(
             const due = propsToTaskProps(await listProperties([successorId], workspaceId), successorId).due_date
             made = { id: successorId, due_date: due && !isEncryptedMetadataValue(due) ? due : null }
           }
+        }
+        if (encrypted.length > 0) {
+          emitDiagnosticLog({
+            level: 'warning',
+            logger: 'aurora-mcp.e2ee',
+            event: 'encrypted_values_skipped',
+            message: 'Withheld end-to-end encrypted task fields.',
+            details: { area: 'task', fields: [...new Set(encrypted)] },
+          })
         }
         return {
           type: 'task',
@@ -1628,6 +1648,15 @@ async function executeToolCallUnsafe(
       case 'get_artifact_capabilities': {
         const capabilities = await getAuroraImportCapabilities(workspaceId)
         const artifacts = capabilities.artifacts
+        if (!artifacts) {
+          emitDiagnosticLog({
+            level: 'warning',
+            logger: 'aurora-mcp.fallback',
+            event: 'artifact_capabilities_fallback',
+            message: 'AuroraCloud did not return artifact capability metadata; using contract defaults.',
+            details: { area: 'artifact_capabilities' },
+          })
+        }
         return {
           type: 'artifact_capabilities',
           workspaceId: capabilities.workspaceId,

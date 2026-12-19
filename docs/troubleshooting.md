@@ -1,8 +1,34 @@
 # Troubleshooting
 
+Start by running `npx @ogard-labs/aurora-mcp doctor` (or `npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` / `aurora-mcp doctor`) with the same `AURORA_API_URL` and `AURORA_API_TOKEN` environment variables used by your MCP client. It checks API reachability, token validity and email verification, granted workspaces and scopes, a bounded read of one object per granted workspace, and workspace knowledge health, then prints generic actionable fixes and exits non-zero on failure.
+
 Never include an `aur_mcp_client_` or `aur_mcp_` token, workspace content, or production user data in
 logs, screenshots, issues, or support messages. Use the token fingerprint from
 **Settings → Workspace → MCP Access** when you need to identify a token.
+
+## Self-check (`doctor`), debug logs, and retries
+
+### Run `aurora-mcp doctor`
+
+```bash
+AURORA_API_URL=https://api.aurora.ink \
+AURORA_API_TOKEN=REDACTED \
+npx -y @ogard-labs/aurora-mcp@0.4.0 doctor
+```
+
+For a legacy `aur_mcp_` token, also pass `AURORA_WORKSPACE_ID`. `doctor` exits `0` when all checks pass (including advisory warnings such as an E2EE locked workspace index) and exits non-zero when configuration, reachability, authentication, email verification, grants, object reads, or knowledge health fail. Output is redacted and never prints tokens, emails, query strings, or workspace content.
+
+### Debug request log and MCP logging
+
+- Set `AURORA_MCP_DEBUG=1` to write one redacted stderr line per AuroraCloud request containing HTTP method, path (without query strings or query values), status, duration in milliseconds, and retry count. Tokens, emails, query values, and request/response content are never logged.
+- The server advertises the MCP `logging` capability and supports `logging/setLevel`. Clients receive redacted `notifications/message` entries for warnings (fallbacks, skipped end-to-end encrypted values, and exhausted retries) and, when set to `debug`, for individual safe retry attempts.
+
+### Automatic retries and timeout budgets
+
+- Safe or idempotent AuroraCloud requests (`GET`, `HEAD`, `OPTIONS`, `PUT`, `PATCH` with the same body, and `POST` with an explicit `Idempotency-Key`) retry automatically on `429`, `502`, `503`, `504`, timeout, and network errors with exponential backoff and full jitter.
+- `Retry-After` headers are honored up to 10 seconds when they fit within the remaining request time budget; retries keep total elapsed time below `AURORA_REQUEST_TIMEOUT_MS` (default `30000` ms, `0` disables timeouts).
+- `AURORA_MAX_RETRIES` defaults to `2` (up to 3 total attempts; set `0` to disable retries; capped at `5`).
+- Plain `POST` creates and `4xx` responses (including `410 Gone`) are never retried.
 
 ## Process and configuration errors
 
@@ -35,8 +61,8 @@ logs, screenshots, issues, or support messages. Use the token fingerprint from
 | `404` | The workspace or record was not found or is not accessible to this credential. | Verify the workspace ID and object ID; do not assume a record exists in another workspace. |
 | `409` / `conflict` | The page changed on AuroraCloud after the agent read it (`expected_updated_at` no longer matches, or a guarded row changed). Nothing was written. | Read the page again with `get_object`, check the change with the person, then retry with the new `updated_at`. |
 | `410` | AuroraCloud retired the resource or no longer accepts this kind of request (it refuses writes to the old `task_lists` collection this way; this server only reads it). | Update the Aurora MCP server to the latest version. Retrying will not help. |
-| `429` | The token exceeded a read or write rate limit. | Wait for the `retry-after` interval, reduce repeated calls, and retry once. |
-| `5xx` | AuroraCloud or a dependency failed. | Retry later. If it persists, report sanitized timing, status, package version, and token fingerprint only. |
+| `429` | The token exceeded a read or write rate limit. | Safe requests automatically retry when `Retry-After` fits within the cap and request timeout budget; otherwise wait for the `retry-after` interval, reduce repeated calls, and retry once. |
+| `5xx` | AuroraCloud or a dependency failed. | Safe requests automatically retry transient `502`, `503`, and `504` responses within `AURORA_MAX_RETRIES` and the request timeout budget. If it persists, run `npx @ogard-labs/aurora-mcp doctor` and report sanitized timing, status, package version, and token fingerprint only. |
 
 ## Content is locked or unavailable
 

@@ -8,6 +8,14 @@
 import type { AuroraConnectionContext, ContentReadResult, GrantedWorkspace } from './contracts.js'
 import { AuroraApiError, ToolConflictError, ToolInputError, ToolNotFoundError } from './errors.js'
 import { auroraRoute, E2EE_MARKER, TASK_LIST_OBJECT_TYPE, TASK_LIST_PROPERTY_KEYS as LIST_KEYS, TASK_PROPERTY_KEYS as KEYS } from './auroraContract.js'
+import { emitDiagnosticLog, recordHttpRequestDiagnostic, sanitizeRequestPath } from './diagnostics.js'
+import {
+  executeWithRetry,
+  isSafeToRetryRequest,
+  parseRetryAfterMs,
+  readMaxRetries,
+  readRequestTimeoutMs,
+} from './retry.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
 import type {
   CustomDatabaseTemplateDefault,
@@ -180,7 +188,10 @@ type BackendClient = {
   authStore: BackendAuthStore
   filter(template: string, params: Record<string, unknown>): string
   collection(name: string): BackendCollection
-  request<T = unknown>(path: string, options?: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit }): Promise<T>
+  request<T = unknown>(
+    path: string,
+    options?: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit; retry?: boolean; auth?: boolean },
+  ): Promise<T>
 }
 
 // ── Singleton backend instance ───────────────────────────────────────────────
@@ -207,6 +218,7 @@ export function getAuroraClient(): BackendClient {
 export type AuthenticateOptions = {
   token?: string
   workspaceId?: string
+  silent?: boolean
 }
 
 export async function listGrantedWorkspaces(): Promise<GrantedWorkspace[]> {
@@ -226,7 +238,7 @@ export async function authenticate(options: AuthenticateOptions = {}): Promise<A
     client.authStore.save(token, null)
     if (token.startsWith('aur_mcp_client_')) {
       const workspaces = await listGrantedWorkspaces()
-      process.stderr.write('Aurora MCP authenticated.\n')
+      if (!options.silent) process.stderr.write('Aurora MCP authenticated.\n')
       return { kind: 'client', workspaces }
     }
     if (!workspaceId) throw new Error('AURORA_WORKSPACE_ID environment variable is required for legacy credentials')
@@ -257,7 +269,7 @@ export async function authenticate(options: AuthenticateOptions = {}): Promise<A
   if (!members.items.length) {
     throw new Error('Authenticated user is not a member of the configured workspace')
   }
-  process.stderr.write('Aurora MCP authenticated.\n')
+  if (!options.silent) process.stderr.write('Aurora MCP authenticated.\n')
   return { kind: 'legacy_workspace', defaultWorkspaceId: workspaceId, workspaces: [] }
 }
 
@@ -902,6 +914,13 @@ export async function getContent(objectId: string, workspaceId: string): Promise
     const json = r['content_json']
     if (!json) return { availability: 'empty', text: null }
     if (isE2eeEncryptedPayload(json)) {
+      emitDiagnosticLog({
+        level: 'warning',
+        logger: 'aurora-mcp.e2ee',
+        event: 'encrypted_content_skipped',
+        message: 'Skipped end-to-end encrypted object content.',
+        details: { area: 'content' },
+      })
       return { availability: 'encrypted_locked', text: null }
     }
     const text = extractTextFromDoc(typeof json === 'string' ? JSON.parse(json) : json)
@@ -1004,6 +1023,77 @@ export async function listWorkspaceRecentKnowledgeServer(
     { method: 'GET' },
   )
   return normalizeWorkspaceKnowledgeResponse(payload).items
+}
+
+export const WORKSPACE_KNOWLEDGE_HEALTH_STATUSES = [
+  'current',
+  'indexing',
+  'stale',
+  'disabled',
+  'encrypted_locked',
+  'provider_missing',
+  'offline_unavailable',
+  'unsupported',
+] as const
+
+export type WorkspaceKnowledgeHealthStatus = (typeof WORKSPACE_KNOWLEDGE_HEALTH_STATUSES)[number]
+
+export const WORKSPACE_KNOWLEDGE_RECOVERY_ACTIONS = [
+  'none',
+  'reindex',
+  'open_settings',
+  'unlock_workspace',
+] as const
+
+export type WorkspaceKnowledgeRecoveryAction = (typeof WORKSPACE_KNOWLEDGE_RECOVERY_ACTIONS)[number]
+
+export type WorkspaceKnowledgeHealth = {
+  status: WorkspaceKnowledgeHealthStatus
+  indexedObjectCount: number
+  eligibleObjectCount: number
+  staleObjectCount: number
+  lastIndexedAt: string | null
+  semanticIndexingEnabled: boolean
+  localEmbeddingStatus: 'not_configured' | 'ready' | 'unavailable'
+  recoveryActions: WorkspaceKnowledgeRecoveryAction[]
+}
+
+function normalizeNonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0
+}
+
+export async function getWorkspaceKnowledgeHealthServer(workspaceId: string): Promise<WorkspaceKnowledgeHealth> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  if (!trimmedWorkspaceId) throw new ToolInputError('workspaceId is required')
+  const payload = await getAuroraClient().request<Record<string, unknown>>(
+    auroraRoute('knowledgeHealth', { workspaceId: encodeURIComponent(trimmedWorkspaceId) }),
+    { method: 'GET' },
+  )
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Invalid workspace knowledge health response')
+  }
+  const status = WORKSPACE_KNOWLEDGE_HEALTH_STATUSES.includes(payload['status'] as WorkspaceKnowledgeHealthStatus)
+    ? payload['status'] as WorkspaceKnowledgeHealthStatus
+    : 'unsupported'
+  const localEmbeddingStatus = payload['localEmbeddingStatus'] === 'ready' || payload['localEmbeddingStatus'] === 'unavailable'
+    ? payload['localEmbeddingStatus']
+    : 'not_configured'
+  const rawActions = Array.isArray(payload['recoveryActions']) ? payload['recoveryActions'] : []
+  const recoveryActions = rawActions.filter((action): action is WorkspaceKnowledgeRecoveryAction => (
+    WORKSPACE_KNOWLEDGE_RECOVERY_ACTIONS.includes(action as WorkspaceKnowledgeRecoveryAction)
+  ))
+  return {
+    status,
+    indexedObjectCount: normalizeNonNegativeInt(payload['indexedObjectCount']),
+    eligibleObjectCount: normalizeNonNegativeInt(payload['eligibleObjectCount']),
+    staleObjectCount: normalizeNonNegativeInt(payload['staleObjectCount']),
+    lastIndexedAt: typeof payload['lastIndexedAt'] === 'string' && payload['lastIndexedAt'].trim()
+      ? payload['lastIndexedAt']
+      : null,
+    semanticIndexingEnabled: payload['semanticIndexingEnabled'] === true,
+    localEmbeddingStatus,
+    recoveryActions: recoveryActions.length > 0 ? recoveryActions : ['none'],
+  }
 }
 
 export async function setContent(
@@ -1319,6 +1409,15 @@ export async function readTaskLists(workspaceId: string): Promise<TaskListsSnaps
     }
     lists.push(legacy)
   }
+  if (encryptedCount > 0) {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.e2ee',
+      event: 'encrypted_values_skipped',
+      message: 'Skipped end-to-end encrypted task list metadata.',
+      details: { area: 'task_lists', count: encryptedCount },
+    })
+  }
   return { lists, encryptedCount, encryptedNameIds }
 }
 
@@ -1338,7 +1437,16 @@ async function readLegacyTaskLists(workspaceId: string): Promise<AuroraTaskList[
     }))
   } catch (error) {
     // The legacy table is retired: once AuroraCloud drops it, only objects remain.
-    if (error instanceof AuroraApiError && (error.status === 404 || error.status === 410)) return []
+    if (error instanceof AuroraApiError && (error.status === 404 || error.status === 410)) {
+      emitDiagnosticLog({
+        level: 'warning',
+        logger: 'aurora-mcp.fallback',
+        event: 'legacy_task_lists_unavailable',
+        message: 'Legacy task_lists collection is unavailable; using task_list objects only.',
+        details: { area: 'task_lists', status: error.status },
+      })
+      return []
+    }
     throw error
   }
 }
@@ -1367,7 +1475,25 @@ export async function readWorkspaceTaskStatuses(workspaceId: string): Promise<Wo
   if (record && record['workspace_id'] !== undefined && record['workspace_id'] !== workspaceId) {
     throw new Error('Task status lookup returned a foreign workspace record')
   }
-  return resolveWorkspaceTaskStatuses(typeof record?.['value_text'] === 'string' ? record['value_text'] : null)
+  const resolved = resolveWorkspaceTaskStatuses(typeof record?.['value_text'] === 'string' ? record['value_text'] : null)
+  if (resolved.source === 'encrypted') {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.e2ee',
+      event: 'encrypted_values_skipped',
+      message: 'Task status config is end-to-end encrypted; falling back to built-in statuses.',
+      details: { area: 'task_statuses', source: resolved.source },
+    })
+  } else if (resolved.source !== 'workspace') {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.fallback',
+      event: 'task_statuses_fallback',
+      message: 'Falling back to built-in task statuses.',
+      details: { area: 'task_statuses', source: resolved.source },
+    })
+  }
+  return resolved
 }
 
 export async function listTaskStatuses(workspaceId: string): Promise<string[]> {
@@ -1899,15 +2025,6 @@ function getAuroraApiUrl(): string {
   return value.replace(/\/+$/, '')
 }
 
-/** Read the request timeout from env. Default 30s. 0 disables. */
-function readRequestTimeoutMs(): number {
-  const raw = process.env['AURORA_REQUEST_TIMEOUT_MS']?.trim()
-  if (!raw) return 30000
-  const ms = Number(raw)
-  if (!Number.isFinite(ms) || ms < 0) return 30000
-  return Math.ceil(ms)
-}
-
 async function ensureAuthRecord(): Promise<void> {
   const client = getAuroraClient()
   if (client.authStore.record?.['id']) return
@@ -1934,45 +2051,131 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
       return `"${String(value ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
     })
 
-  const request = async <T = unknown>(path: string, options: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit } = {}): Promise<T> => {
+  const request = async <T = unknown>(
+    path: string,
+    options: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit; retry?: boolean; auth?: boolean } = {},
+  ): Promise<T> => {
     const headers = new Headers(options.headers)
-    if (authStore.token) headers.set('authorization', `Bearer ${authStore.token}`)
+    if (authStore.token && options.auth !== false) headers.set('authorization', `Bearer ${authStore.token}`)
     if (options.body !== undefined && options.rawBody !== undefined) throw new Error('Request cannot contain JSON and raw bodies together')
     if (options.body !== undefined) headers.set('content-type', 'application/json')
+
+    const method = (options.method ?? 'GET').trim().toUpperCase()
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`
+    const safePath = sanitizeRequestPath(normalizedPath)
+    const requestBody = options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body))
     const timeoutMs = readRequestTimeoutMs()
-    let response: Response
-    try {
-      response = await fetch(`${baseUrl}${path.startsWith('/') ? path : `/${path}`}`, {
-        method: options.method ?? 'GET',
-        headers,
-        body: options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
-        signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new AuroraApiError(0, 'timeout', `Request timed out after ${timeoutMs}ms`)
-      }
-      throw new AuroraApiError(
-        0,
-        'network_error',
-        error instanceof Error ? error.message : 'Network request failed',
-      )
-    }
-    if (!response.ok) {
-      let message = `${response.status} ${response.statusText}`
-      let code: string | null = null
-      try {
-        const json = await response.json() as { code?: unknown; error?: unknown; message?: unknown }
-        if (typeof json.code === 'string') code = json.code
-        if (typeof json.error === 'string') message = json.error
-        else if (typeof json.message === 'string') message = json.message
-      } catch {
-        // ignore parse failure
-      }
-      throw new AuroraApiError(response.status, code, message, readRetryAfterSeconds(response.headers.get('retry-after')))
-    }
-    if (response.status === 204) return undefined as T
-    return await response.json() as T
+    const maxRetries = readMaxRetries()
+    const safeToRetry = isSafeToRetryRequest({ method, headers, rawBody: options.rawBody, retry: options.retry })
+
+    return executeWithRetry<T>(
+      async ({ attemptTimeoutMs }) => {
+        let response: Response
+        try {
+          response = await fetch(`${baseUrl}${normalizedPath}`, {
+            method,
+            headers,
+            body: requestBody,
+            signal: attemptTimeoutMs > 0 ? AbortSignal.timeout(attemptTimeoutMs) : undefined,
+          })
+        } catch (error) {
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            return {
+              ok: false,
+              status: 'timeout',
+              retryAfterMs: null,
+              error: new AuroraApiError(0, 'timeout', `Request timed out after ${attemptTimeoutMs}ms`),
+            }
+          }
+          return {
+            ok: false,
+            status: 'network_error',
+            retryAfterMs: null,
+            error: new AuroraApiError(
+              0,
+              'network_error',
+              error instanceof Error ? error.message : 'Network request failed',
+            ),
+          }
+        }
+
+        if (!response.ok) {
+          let message = `${response.status} ${response.statusText}`
+          let code: string | null = null
+          try {
+            const json = await response.json() as { code?: unknown; error?: unknown; message?: unknown }
+            if (typeof json.code === 'string') code = json.code
+            if (typeof json.error === 'string') message = json.error
+            else if (typeof json.message === 'string') message = json.message
+          } catch {
+            // ignore parse failure
+          }
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
+          const retryAfterSeconds = retryAfterMs === null ? null : Math.ceil(retryAfterMs / 1000)
+          return {
+            ok: false,
+            status: response.status,
+            retryAfterMs,
+            error: new AuroraApiError(response.status, code, message, retryAfterSeconds),
+          }
+        }
+
+        if (response.status === 204) return { ok: true, status: 204, value: undefined as T }
+        try {
+          return { ok: true, status: response.status, value: await response.json() as T }
+        } catch (error) {
+          return { ok: false, status: response.status, retryAfterMs: null, error }
+        }
+      },
+      {
+        safeToRetry,
+        maxRetries,
+        timeoutMs,
+        onRetry(info) {
+          emitDiagnosticLog({
+            level: 'debug',
+            logger: 'aurora-mcp.http',
+            event: 'request_retry',
+            message: 'Retrying safe AuroraCloud request after transient failure.',
+            details: {
+              method,
+              path: safePath,
+              attempt: info.attempt,
+              nextAttempt: info.nextAttempt,
+              maxAttempts: info.maxAttempts,
+              status: info.status,
+              delayMs: info.delayMs,
+              source: info.source,
+            },
+          })
+        },
+        onComplete(info) {
+          recordHttpRequestDiagnostic({
+            method,
+            path: safePath,
+            status: info.status,
+            durationMs: info.durationMs,
+            retries: info.retries,
+          })
+          if (!info.ok && info.retries > 0 && info.exhaustedReason) {
+            emitDiagnosticLog({
+              level: 'warning',
+              logger: 'aurora-mcp.http',
+              event: 'request_retry_exhausted',
+              message: 'AuroraCloud request failed after exhausting safe retries.',
+              details: {
+                method,
+                path: safePath,
+                attempts: info.attempts,
+                retries: info.retries,
+                status: info.status,
+                reason: info.exhaustedReason,
+              },
+            })
+          }
+        },
+      },
+    )
   }
 
   const collection = (name: string): BackendCollection => ({
@@ -2005,15 +2208,6 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
   })
 
   return { authStore, filter, collection, request }
-}
-
-function readRetryAfterSeconds(value: string | null): number | null {
-  if (!value) return null
-  const seconds = Number(value)
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds)
-  const retryAt = Date.parse(value)
-  if (Number.isNaN(retryAt)) return null
-  return Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
 }
 
 function toQueryString(

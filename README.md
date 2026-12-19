@@ -105,6 +105,9 @@ New client credentials require these environment variables:
 | `AURORA_MCP_STATE_DIR` | optional private plan/journal directory outside that vault |
 | `AURORA_MCP_TOOLSETS` | optional comma-separated toolsets (`core`, `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`, `obsidian`, `artifacts`, `meta`); unset enables all |
 | `AURORA_MCP_READ_ONLY` | optional `1` (or `true`) to hide and refuse all write tools; unset or `0` allows configured writes |
+| `AURORA_REQUEST_TIMEOUT_MS` | optional request timeout budget in ms (default `30000`, `0` disables) |
+| `AURORA_MAX_RETRIES` | optional safe retry count (default `2`, `0` disables, max `5`) |
+| `AURORA_MCP_DEBUG` | optional; set `1` for redacted per-request stderr diagnostics |
 
 Do not set `AURORA_WORKSPACE_ID` for a client credential. The server discovers
 only its owner-approved grants with `list_workspaces`; each data call then
@@ -267,8 +270,9 @@ attachments even when vault content links to them.
 5. Only then extend that workspace grant with any optional read scopes the
    workflow genuinely needs.
 
-If the connection fails, see [Troubleshooting](docs/troubleshooting.md). Never
-paste the raw token into logs or bug reports.
+If the connection fails, run `npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` and
+see [Troubleshooting](docs/troubleshooting.md). Never paste the raw token into
+logs or bug reports.
 
 ## Manage and revoke access
 
