@@ -159,6 +159,34 @@ test('executeWithRetry enforces full-jitter backoff, Retry-After limits, and vir
     random: () => 0.5,
   })
   assert.deepEqual(budgetDecision, { retry: false, reason: 'retry_after_exceeds_budget' })
+
+  // Deterministic virtual clock: once attempt 1 consumes enough of the budget that
+  // backoff + minAttemptBudgetMs exceeds remainingBudgetMs, retry stops after attempt 1.
+  let tightNow = 10_000
+  let tightAttempts = 0
+  let tightExhaustedReason: string | undefined
+  await assert.rejects(
+    () => executeWithRetry(
+      async () => {
+        tightAttempts += 1
+        tightNow += 80
+        return { ok: false, status: 'timeout', retryAfterMs: null, error: new AuroraApiError(0, 'timeout', 'timed out') }
+      },
+      {
+        safeToRetry: true,
+        maxRetries: 2,
+        timeoutMs: 140,
+        baseDelayMs: 100,
+        now: () => tightNow,
+        random: () => 0.5,
+        sleep: async (ms) => { tightNow += ms },
+        onComplete: (info) => { tightExhaustedReason = info.exhaustedReason },
+      },
+    ),
+    (error: unknown) => error instanceof AuroraApiError && error.code === 'timeout',
+  )
+  assert.equal(tightAttempts, 1)
+  assert.equal(tightExhaustedReason, 'budget_exhausted')
 })
 
 test('fake server: 503 followed by 200 succeeds on GET', async () => {
@@ -273,27 +301,51 @@ test('fake server: AURORA_MAX_RETRIES controls attempt limit and 0 disables retr
 })
 
 test('fake server: total time budget stays below AURORA_REQUEST_TIMEOUT_MS and retries transient timeouts', async () => {
-  // Part A: slow 503 exhausts tight budget before attempting a second try.
+  // Part A: Retry-After exceeding the remaining budget deterministically stops after attempt 1
+  // (300ms is well below maxRetryAfterMs=10s, so refusal is strictly due to the request budget).
+  let retryAfterBudgetAttempts = 0
+  await withServer((_req, res) => {
+    retryAfterBudgetAttempts += 1
+    res.statusCode = 503
+    res.setHeader('content-type', 'application/json')
+    res.setHeader('retry-after', '0.3')
+    res.end(JSON.stringify({ error: 'busy beyond remaining budget' }))
+  }, async () => {
+    process.env['AURORA_REQUEST_TIMEOUT_MS'] = '200'
+    const started = Date.now()
+    await assert.rejects(
+      () => getAuroraClient().request('/api/mcp/workspaces', { method: 'GET' }),
+      (error: unknown) => error instanceof AuroraApiError && error.status === 503,
+    )
+    assert.equal(retryAfterBudgetAttempts, 1)
+    assert.ok(Date.now() - started < 400)
+  })
+
+  // Part B: slow 503s / attempt timeouts stay bounded by AURORA_REQUEST_TIMEOUT_MS
+  // regardless of full-jitter backoff draws.
   let slowAttempts = 0
   await withServer((_req, res) => {
     slowAttempts += 1
-    setTimeout(() => {
-      res.statusCode = 503
-      res.setHeader('content-type', 'application/json')
-      res.end(JSON.stringify({ error: 'slow failure' }))
-    }, 100)
+    const timer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.statusCode = 503
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ error: 'slow failure' }))
+      }
+    }, 120)
+    res.on('close', () => clearTimeout(timer))
   }, async () => {
-    process.env['AURORA_REQUEST_TIMEOUT_MS'] = '140'
+    process.env['AURORA_REQUEST_TIMEOUT_MS'] = '160'
     const started = Date.now()
     await assert.rejects(
       () => getAuroraClient().request('/api/mcp/workspaces', { method: 'GET' }),
       (error: unknown) => error instanceof AuroraApiError && (error.status === 503 || error.code === 'timeout'),
     )
-    assert.equal(slowAttempts, 1)
-    assert.ok(Date.now() - started < 400)
+    assert.ok(slowAttempts >= 1 && slowAttempts <= 3, `expected 1..3 bounded attempts, got ${slowAttempts}`)
+    assert.ok(Date.now() - started < 500)
   })
 
-  // Part B: attempt 1 times out, attempt 2 succeeds within AURORA_REQUEST_TIMEOUT_MS.
+  // Part C: attempt 1 times out, attempt 2 succeeds within AURORA_REQUEST_TIMEOUT_MS.
   let timeoutAttempts = 0
   await withServer((_req, res) => {
     timeoutAttempts += 1

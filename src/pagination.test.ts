@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 import { resetAuroraClientForTests } from './auroraClient.js'
+import { ToolInputError } from './errors.js'
+import { decodePageCursor, encodePageCursor, paginateSnapshotItems, queryFingerprint, type CursorBoundaryKey, type PaginatedSlice } from './pagination.js'
 import { executeToolCall, formatToolResult } from './tools.js'
 
 async function withServer(
@@ -699,5 +701,369 @@ test('get_object combines format: markdown with max_chars, offset, section, fiel
     if (artMd.type !== 'object') return
     assert.equal(artMd.availability, 'available')
     assert.match(artMd.content ?? '', /Artifact \(tier: static-design/)
+  })
+})
+
+test('paginateSnapshotItems resumes via keyset boundary and emitted IDs without skipping unchanged items when earlier items are edited or deleted', () => {
+  type Item = { id: string; rank: number; updatedAt: string }
+  const base: Item[] = [
+    { id: 'A', rank: 1, updatedAt: '2026-07-01T00:00:01.000Z' },
+    { id: 'B', rank: 2, updatedAt: '2026-07-01T00:00:02.000Z' },
+    { id: 'C', rank: 3, updatedAt: '2026-07-01T00:00:03.000Z' },
+    { id: 'D', rank: 4, updatedAt: '2026-07-01T00:00:04.000Z' },
+  ]
+  const fp = queryFingerprint('test_snapshot', 'workspace-1', { kind: 'demo' })
+
+  // Mode 1: Keyset boundary resume.
+  const keysetOptions = {
+    limit: 2,
+    fingerprint: fp,
+    sort: 'rank',
+    getUpdatedAt: (item: Item) => item.updatedAt,
+    getId: (item: Item) => item.id,
+    getBoundaryKey: (item: Item): CursorBoundaryKey => [item.rank, item.id],
+    isValidBoundaryKey: (boundary: CursorBoundaryKey) => (
+      boundary.length === 2 && typeof boundary[0] === 'number' && typeof boundary[1] === 'string'
+    ),
+    compareBoundary: (item: Item, boundary: CursorBoundaryKey) => (
+      (item.rank - (boundary[0] as number)) || item.id.localeCompare(boundary[1] as string)
+    ),
+  }
+
+  const page1 = paginateSnapshotItems(base, { ...keysetOptions, cursor: null })
+  assert.deepEqual(page1.items.map((item) => item.id), ['A', 'B'])
+  assert.equal(page1.remaining, 2)
+  assert.ok(page1.nextCursor)
+  const decodedPage1 = decodePageCursor(page1.nextCursor, fp, 'rank')
+  assert.ok(decodedPage1)
+
+  const scenarios: Array<{ name: string; mutated: Item[] }> = [
+    {
+      name: 'editing A beyond snapshot',
+      mutated: base.map((item) => (item.id === 'A' ? { ...item, updatedAt: '2026-07-02T00:00:00.000Z' } : item)),
+    },
+    {
+      name: 'editing B (last emitted item on page 1) beyond snapshot',
+      mutated: base.map((item) => (item.id === 'B' ? { ...item, updatedAt: '2026-07-02T00:00:00.000Z' } : item)),
+    },
+    {
+      name: 'editing both A and B beyond snapshot',
+      mutated: base.map((item) => (item.id === 'A' || item.id === 'B' ? { ...item, updatedAt: '2026-07-02T00:00:00.000Z' } : item)),
+    },
+    {
+      name: 'deleting A',
+      mutated: base.filter((item) => item.id !== 'A'),
+    },
+    {
+      name: 'deleting B',
+      mutated: base.filter((item) => item.id !== 'B'),
+    },
+    {
+      name: 'deleting both A and B',
+      mutated: base.filter((item) => item.id !== 'A' && item.id !== 'B'),
+    },
+    {
+      name: 'inserting a newer item E with higher rank after snapshot',
+      mutated: [{ id: 'E', rank: 0, updatedAt: '2026-07-02T00:00:00.000Z' }, ...base],
+    },
+  ]
+
+  for (const scenario of scenarios) {
+    const page2: PaginatedSlice<Item> = paginateSnapshotItems(scenario.mutated, { ...keysetOptions, cursor: decodedPage1 })
+    assert.deepEqual(page2.items.map((item) => item.id), ['C', 'D'], `keyset mode: ${scenario.name}`)
+    assert.equal(page2.remaining, 0, `keyset mode remaining: ${scenario.name}`)
+    assert.equal(page2.nextCursor, null, `keyset mode nextCursor: ${scenario.name}`)
+  }
+
+  // Mode 2: Emitted-ID anchor resume (for relevance-ordered lists without a keyset comparator).
+  const seenOptions = {
+    limit: 2,
+    fingerprint: fp,
+    sort: 'relevance',
+    getUpdatedAt: (item: Item) => item.updatedAt,
+    getId: (item: Item) => item.id,
+  }
+  const seenPage1 = paginateSnapshotItems(base, { ...seenOptions, cursor: null })
+  assert.deepEqual(seenPage1.items.map((item) => item.id), ['A', 'B'])
+  assert.ok(seenPage1.nextCursor)
+  const decodedSeen1 = decodePageCursor(seenPage1.nextCursor, fp, 'relevance')
+  assert.ok(decodedSeen1)
+
+  for (const scenario of scenarios) {
+    const seenPage2: PaginatedSlice<Item> = paginateSnapshotItems(scenario.mutated, { ...seenOptions, cursor: decodedSeen1 })
+    assert.deepEqual(seenPage2.items.map((item) => item.id), ['C', 'D'], `seen mode: ${scenario.name}`)
+    assert.equal(seenPage2.remaining, 0, `seen mode remaining: ${scenario.name}`)
+    assert.equal(seenPage2.nextCursor, null, `seen mode nextCursor: ${scenario.name}`)
+  }
+
+  // Malformed or mismatched boundary keys are rejected cleanly.
+  const emptyKeyCursor = encodePageCursor({ q: fp, p: 2, o: 2, s: 'rank', u: page1.snapshotUpdatedAt, k: [] })
+  assert.equal(decodePageCursor(emptyKeyCursor, fp, 'rank'), null)
+
+  const wrongShapeCursor = encodePageCursor({ q: fp, p: 2, o: 2, s: 'rank', u: page1.snapshotUpdatedAt, k: ['not-a-number', 'B'] })
+  const decodedWrongShape = decodePageCursor(wrongShapeCursor, fp, 'rank')
+  assert.ok(decodedWrongShape)
+  assert.throws(
+    () => paginateSnapshotItems(base, { ...keysetOptions, cursor: decodedWrongShape }),
+    (error: unknown) => error instanceof ToolInputError,
+  )
+})
+
+test('list_tasks, list_comments, and run_saved_view do not skip unchanged items when page-1 items are edited mid-pagination', async () => {
+  let tasks = [
+    { id: 'task-A', title: 'Task A', priority: 'Urgent', due_date: '2026-08-01', updated_at: '2026-07-01T00:00:01.000Z' },
+    { id: 'task-B', title: 'Task B', priority: 'High', due_date: '2026-08-02', updated_at: '2026-07-01T00:00:02.000Z' },
+    { id: 'task-C', title: 'Task C', priority: 'Medium', due_date: '2026-08-03', updated_at: '2026-07-01T00:00:03.000Z' },
+    { id: 'task-D', title: 'Task D', priority: 'Low', due_date: '2026-08-04', updated_at: '2026-07-01T00:00:04.000Z' },
+  ]
+  let comments = [
+    { id: 'cm-A', created_at: '2026-07-01T10:00:00.000Z', updated_at: '2026-07-01T10:00:00.000Z', body: 'Comment A' },
+    { id: 'cm-B', created_at: '2026-07-01T11:00:00.000Z', updated_at: '2026-07-01T11:00:00.000Z', body: 'Comment B' },
+    { id: 'cm-C', created_at: '2026-07-01T12:00:00.000Z', updated_at: '2026-07-01T12:00:00.000Z', body: 'Comment C' },
+    { id: 'cm-D', created_at: '2026-07-01T13:00:00.000Z', updated_at: '2026-07-01T13:00:00.000Z', body: 'Comment D' },
+  ]
+  let viewRows = [
+    { id: 'row-A', title: 'Row A', score: 40, updated_at: '2026-07-01T00:00:01.000Z' },
+    { id: 'row-B', title: 'Row B', score: 30, updated_at: '2026-07-01T00:00:02.000Z' },
+    { id: 'row-C', title: 'Row C', score: 20, updated_at: '2026-07-01T00:00:03.000Z' },
+    { id: 'row-D', title: 'Row D', score: 10, updated_at: '2026-07-01T00:00:04.000Z' },
+  ]
+
+  await withServer((_req, res, url) => {
+    if (url.pathname === '/workspaces/workspace-1/members') {
+      res.end(JSON.stringify({ members: [] }))
+      return
+    }
+    if (url.pathname === '/api/collections/task_lists/records') {
+      res.statusCode = 410
+      res.end(JSON.stringify({ error: 'gone' }))
+      return
+    }
+    if (url.pathname === '/api/collections/objects/records/page-comments') {
+      res.end(JSON.stringify({
+        id: 'page-comments',
+        workspace_id: 'workspace-1',
+        type: 'page',
+        title: 'Comments Page',
+        icon: null,
+        parent_id: null,
+        is_deleted: false,
+        is_template: false,
+        created_at: '2026-07-01T00:00:00.000Z',
+        updated_at: '2026-07-01T00:00:00.000Z',
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/comments/records') {
+      res.end(JSON.stringify({
+        items: comments.map((item) => ({
+          id: item.id,
+          object_id: 'page-comments',
+          workspace_id: 'workspace-1',
+          block_id: null,
+          parent_id: null,
+          user_id: 'user-1',
+          body: item.body,
+          mention_user_ids: [],
+          is_deleted: false,
+          resolved_at: null,
+          resolved_by: null,
+          guest_name: null,
+          created_at: item.created_at,
+          updated_at: item.updated_at,
+        })),
+        page: 1,
+        perPage: 50,
+        totalItems: comments.length,
+        totalPages: 1,
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/objects/records') {
+      const filter = url.searchParams.get('filter') ?? ''
+      if (filter.includes('type = "task_list"') || filter.includes('type = "collection"')) {
+        res.end(JSON.stringify({ items: [], page: 1, perPage: 50, totalItems: 0, totalPages: 1 }))
+        return
+      }
+      if (filter.includes('type = "database"')) {
+        res.end(JSON.stringify({
+          items: [{
+            id: 'db-1',
+            workspace_id: 'workspace-1',
+            type: 'database',
+            title: 'Scores DB',
+            icon: null,
+            parent_id: null,
+            is_deleted: false,
+            is_template: false,
+            created_at: '2026-07-01T00:00:00.000Z',
+            updated_at: '2026-07-01T00:00:00.000Z',
+          }],
+          page: 1,
+          perPage: 50,
+          totalItems: 1,
+          totalPages: 1,
+        }))
+        return
+      }
+      if (filter.includes('type = "database-row:db-1"')) {
+        res.end(JSON.stringify({
+          items: viewRows.map((row) => ({
+            id: row.id,
+            workspace_id: 'workspace-1',
+            type: 'database-row:db-1',
+            title: row.title,
+            icon: null,
+            parent_id: 'db-1',
+            is_deleted: false,
+            is_template: false,
+            created_at: '2026-07-01T00:00:00.000Z',
+            updated_at: row.updated_at,
+          })),
+          page: 1,
+          perPage: 50,
+          totalItems: viewRows.length,
+          totalPages: 1,
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        items: tasks.map((task) => ({
+          id: task.id,
+          workspace_id: 'workspace-1',
+          type: 'task',
+          title: task.title,
+          icon: null,
+          parent_id: null,
+          is_deleted: false,
+          is_template: false,
+          created_at: '2026-07-01T00:00:00.000Z',
+          updated_at: task.updated_at,
+        })),
+        page: 1,
+        perPage: 50,
+        totalItems: tasks.length,
+        totalPages: 1,
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/content/records') {
+      res.end(JSON.stringify({
+        items: [{
+          id: 'cnt-db-1',
+          object_id: 'db-1',
+          workspace_id: 'workspace-1',
+          content_json: {
+            customSchema: [{ key: 'score', label: 'Score', value_type: 'number', required: false }],
+            views: [{
+              id: 'view-scores',
+              name: 'By score',
+              viewType: 'table',
+              filters: [],
+              filterLogic: 'and',
+              sorts: [{ key: 'score', dir: 'desc' }],
+              visibleProperties: ['score'],
+            }],
+          },
+        }],
+        page: 1,
+        perPage: 50,
+        totalItems: 1,
+        totalPages: 1,
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/object_properties/records') {
+      const filter = url.searchParams.get('filter') ?? ''
+      const taskProps = tasks
+        .filter((task) => filter.includes(`"${task.id}"`))
+        .flatMap((task) => [
+          { id: `${task.id}-s`, object_id: task.id, key: 'status', value_type: 'text', value_text: 'Todo', value_num: null, value_date: null, value_bool: null, value_ref: null, updated_at: task.updated_at },
+          { id: `${task.id}-p`, object_id: task.id, key: 'priority', value_type: 'text', value_text: task.priority, value_num: null, value_date: null, value_bool: null, value_ref: null, updated_at: task.updated_at },
+          { id: `${task.id}-d`, object_id: task.id, key: 'due_date', value_type: 'date', value_text: null, value_num: null, value_date: task.due_date, value_bool: null, value_ref: null, updated_at: task.updated_at },
+        ])
+      const rowProps = viewRows
+        .filter((row) => filter.includes(`"${row.id}"`))
+        .map((row) => ({
+          id: `${row.id}-score`,
+          object_id: row.id,
+          key: 'score',
+          value_type: 'number',
+          value_text: null,
+          value_num: row.score,
+          value_date: null,
+          value_bool: null,
+          value_ref: null,
+          updated_at: row.updated_at,
+        }))
+      const items = [...taskProps, ...rowProps]
+      res.end(JSON.stringify({ items, page: 1, perPage: 50, totalItems: items.length, totalPages: 1 }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'not found' }))
+  }, async () => {
+    // 1. list_tasks: update A, then update B (last item on page 1) beyond snapshot.
+    const tPage1 = await executeToolCall('list_tasks', { limit: 2, sort: 'priority' }, 'workspace-1')
+    assert.equal(tPage1.type, 'tasks')
+    if (tPage1.type !== 'tasks') return
+    assert.deepEqual(tPage1.tasks.map((t) => t.id), ['task-A', 'task-B'])
+    assert.ok(tPage1.next_cursor)
+
+    tasks = tasks.map((t) => (t.id === 'task-A' ? { ...t, updated_at: '2026-07-02T00:00:00.000Z' } : t))
+    const tPage2AfterA = await executeToolCall('list_tasks', { limit: 2, sort: 'priority', cursor: tPage1.next_cursor }, 'workspace-1')
+    assert.equal(tPage2AfterA.type, 'tasks')
+    if (tPage2AfterA.type !== 'tasks') return
+    assert.deepEqual(tPage2AfterA.tasks.map((t) => t.id), ['task-C', 'task-D'])
+    assert.equal(tPage2AfterA.next_cursor, null)
+
+    tasks = tasks.map((t) => (t.id === 'task-B' ? { ...t, updated_at: '2026-07-02T00:00:01.000Z' } : t))
+    const tPage2AfterAB = await executeToolCall('list_tasks', { limit: 2, sort: 'priority', cursor: tPage1.next_cursor }, 'workspace-1')
+    assert.equal(tPage2AfterAB.type, 'tasks')
+    if (tPage2AfterAB.type !== 'tasks') return
+    assert.deepEqual(tPage2AfterAB.tasks.map((t) => t.id), ['task-C', 'task-D'])
+    assert.equal(tPage2AfterAB.next_cursor, null)
+
+    // 2. list_comments: update A and B beyond snapshot.
+    const cPage1 = await executeToolCall('list_comments', { id: 'page-comments', limit: 2 }, 'workspace-1')
+    assert.equal(cPage1.type, 'comments')
+    if (cPage1.type !== 'comments') return
+    assert.deepEqual(cPage1.comments.map((c) => c.id), ['cm-A', 'cm-B'])
+    assert.ok(cPage1.next_cursor)
+
+    comments = comments.map((c) => (c.id === 'cm-A' ? { ...c, updated_at: '2026-07-02T00:00:00.000Z' } : c))
+    const cPage2AfterA = await executeToolCall('list_comments', { id: 'page-comments', limit: 2, cursor: cPage1.next_cursor }, 'workspace-1')
+    assert.equal(cPage2AfterA.type, 'comments')
+    if (cPage2AfterA.type !== 'comments') return
+    assert.deepEqual(cPage2AfterA.comments.map((c) => c.id), ['cm-C', 'cm-D'])
+    assert.equal(cPage2AfterA.next_cursor, null)
+
+    comments = comments.map((c) => (c.id === 'cm-B' ? { ...c, updated_at: '2026-07-02T00:00:01.000Z' } : c))
+    const cPage2AfterAB = await executeToolCall('list_comments', { id: 'page-comments', limit: 2, cursor: cPage1.next_cursor }, 'workspace-1')
+    assert.equal(cPage2AfterAB.type, 'comments')
+    if (cPage2AfterAB.type !== 'comments') return
+    assert.deepEqual(cPage2AfterAB.comments.map((c) => c.id), ['cm-C', 'cm-D'])
+    assert.equal(cPage2AfterAB.next_cursor, null)
+
+    // 3. run_saved_view: update A and B beyond snapshot.
+    const vPage1 = await executeToolCall('run_saved_view', { view_id: 'view-scores', limit: 2 }, 'workspace-1')
+    assert.equal(vPage1.type, 'saved_view_rows')
+    if (vPage1.type !== 'saved_view_rows') return
+    assert.deepEqual(vPage1.rows.map((r) => r.id), ['row-A', 'row-B'])
+    assert.ok(vPage1.next_cursor)
+
+    viewRows = viewRows.map((r) => (r.id === 'row-A' ? { ...r, updated_at: '2026-07-02T00:00:00.000Z' } : r))
+    const vPage2AfterA = await executeToolCall('run_saved_view', { view_id: 'view-scores', limit: 2, cursor: vPage1.next_cursor }, 'workspace-1')
+    assert.equal(vPage2AfterA.type, 'saved_view_rows')
+    if (vPage2AfterA.type !== 'saved_view_rows') return
+    assert.deepEqual(vPage2AfterA.rows.map((r) => r.id), ['row-C', 'row-D'])
+    assert.equal(vPage2AfterA.next_cursor, null)
+
+    viewRows = viewRows.map((r) => (r.id === 'row-B' ? { ...r, updated_at: '2026-07-02T00:00:01.000Z' } : r))
+    const vPage2AfterAB = await executeToolCall('run_saved_view', { view_id: 'view-scores', limit: 2, cursor: vPage1.next_cursor }, 'workspace-1')
+    assert.equal(vPage2AfterAB.type, 'saved_view_rows')
+    if (vPage2AfterAB.type !== 'saved_view_rows') return
+    assert.deepEqual(vPage2AfterAB.rows.map((r) => r.id), ['row-C', 'row-D'])
+    assert.equal(vPage2AfterAB.next_cursor, null)
   })
 })

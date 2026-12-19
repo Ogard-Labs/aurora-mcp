@@ -7,6 +7,7 @@
  * workspace is refused if passed to another.
  */
 import { createHash } from 'node:crypto'
+import { ToolInputError } from './errors.js'
 
 export const PAGE_CURSOR_VERSION = 1 as const
 export const DEFAULT_GET_OBJECT_MAX_CHARS = 20_000
@@ -16,7 +17,12 @@ export const GET_OBJECT_FIELDS = ['metadata', 'properties', 'content'] as const
 export type GetObjectField = (typeof GET_OBJECT_FIELDS)[number]
 
 const MAX_CURSOR_BYTES = 16_384
-const MAX_SEEN_IDS = 250
+const MAX_SEEN_IDS = 500
+const MAX_BOUNDARY_KEY_PARTS = 32
+const MAX_BOUNDARY_KEY_STRING_LEN = 2_048
+
+export type CursorBoundaryValue = string | number | boolean | null
+export type CursorBoundaryKey = CursorBoundaryValue[]
 
 export type PageCursorPayload = {
   v: 1
@@ -32,8 +38,24 @@ export type PageCursorPayload = {
   u: string | null
   /** Optional `updated_at` of the last emitted item for keyset resume. */
   lu?: string | null
-  /** Optional item IDs already emitted at `lu` to avoid boundary duplicates/skips. */
+  /** Optional item IDs already emitted at `lu` (or prior snapshot pages) to avoid boundary duplicates/skips. */
   seen?: string[]
+  /** Optional keyset boundary tuple of the last emitted item for deterministic snapshot resume. */
+  k?: CursorBoundaryKey
+}
+
+function isValidCursorBoundaryValue(value: unknown): value is CursorBoundaryValue {
+  if (value === null || typeof value === 'boolean') return true
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (typeof value === 'string') return value.length <= MAX_BOUNDARY_KEY_STRING_LEN
+  return false
+}
+
+function isValidCursorBoundaryKey(value: unknown): value is CursorBoundaryKey {
+  return Array.isArray(value)
+    && value.length >= 1
+    && value.length <= MAX_BOUNDARY_KEY_PARTS
+    && value.every(isValidCursorBoundaryValue)
 }
 
 export function queryFingerprint(
@@ -85,6 +107,10 @@ export function decodePageCursor(
     ) {
       return null
     }
+    const k = parsed['k']
+    if (k !== undefined && !isValidCursorBoundaryKey(k)) {
+      return null
+    }
     return {
       v: PAGE_CURSOR_VERSION,
       q: expectedFingerprint,
@@ -94,6 +120,7 @@ export function decodePageCursor(
       u,
       ...(lu !== undefined ? { lu } : {}),
       ...(seen !== undefined ? { seen } : {}),
+      ...(k !== undefined ? { k } : {}),
     }
   } catch {
     return null
@@ -133,9 +160,26 @@ export type PaginatedSlice<T> = {
   snapshotUpdatedAt: string | null
 }
 
+function buildBoundedSeenCursor(
+  base: Omit<PageCursorPayload, 'v' | 'seen' | 'k'>,
+  seenIds: readonly string[],
+): string {
+  if (seenIds.length === 0) return encodePageCursor(base)
+  let trimmed = seenIds.length > MAX_SEEN_IDS
+    ? seenIds.slice(seenIds.length - MAX_SEEN_IDS)
+    : [...seenIds]
+  while (trimmed.length > 0) {
+    const encoded = encodePageCursor({ ...base, seen: trimmed })
+    if (encoded.length <= MAX_CURSOR_BYTES) return encoded
+    trimmed = trimmed.slice(Math.max(1, Math.floor(trimmed.length / 4)))
+  }
+  return encodePageCursor(base)
+}
+
 /**
  * Page through an in-memory ordered result list using a snapshot `updated_at`
- * ceiling so newly created/edited records after page 1 do not shift later pages.
+ * ceiling and a stable keyset boundary (or emitted-ID anchor) so edits or
+ * deletions to already-emitted records never skip unchanged items on later pages.
  */
 export function paginateSnapshotItems<T>(
   items: readonly T[],
@@ -145,6 +189,14 @@ export function paginateSnapshotItems<T>(
     fingerprint: string
     sort: string
     getUpdatedAt: (item: T) => string | null | undefined
+    /** Stable unique identifier per item for boundary resume without mutable offsets. */
+    getId?: (item: T) => string
+    /** Keyset boundary tuple matching the item's sort order (paired with `compareBoundary`). */
+    getBoundaryKey?: (item: T) => CursorBoundaryKey
+    /** Optional validator for a decoded `cursor.k` tuple before comparing it against items. */
+    isValidBoundaryKey?: (boundary: CursorBoundaryKey) => boolean
+    /** Compare an item against a saved boundary key (> 0 means strictly after). */
+    compareBoundary?: (item: T, boundary: CursorBoundaryKey) => number
   },
 ): PaginatedSlice<T> {
   const snapshotUpdatedAt = options.cursor
@@ -158,20 +210,74 @@ export function paginateSnapshotItems<T>(
       })
     : [...items]
 
-  const offset = options.cursor?.o ?? 0
+  let afterBoundary: T[]
+  if (!options.cursor) {
+    afterBoundary = eligible
+  } else if (options.compareBoundary && options.cursor.k) {
+    if (options.isValidBoundaryKey && !options.isValidBoundaryKey(options.cursor.k)) {
+      throw new ToolInputError('cursor is invalid or does not match this query')
+    }
+    const boundary = options.cursor.k
+    afterBoundary = eligible.filter((item) => options.compareBoundary!(item, boundary) > 0)
+  } else if (options.getId && options.cursor.seen && options.cursor.seen.length > 0) {
+    const seenList = options.cursor.seen
+    const seenSet = new Set(seenList)
+    const indexById = new Map<string, number>()
+    eligible.forEach((item, index) => {
+      const id = options.getId!(item)
+      if (id && !indexById.has(id)) indexById.set(id, index)
+    })
+    let anchorIndex = -1
+    for (let i = seenList.length - 1; i >= 0; i -= 1) {
+      const idx = indexById.get(seenList[i]!)
+      if (idx !== undefined) {
+        anchorIndex = idx
+        break
+      }
+    }
+    if (anchorIndex >= 0) {
+      afterBoundary = eligible.slice(anchorIndex + 1).filter((item) => !seenSet.has(options.getId!(item)))
+    } else if (seenList.length >= options.cursor.o) {
+      afterBoundary = eligible.filter((item) => !seenSet.has(options.getId!(item)))
+    } else {
+      afterBoundary = eligible.slice(options.cursor.o).filter((item) => !seenSet.has(options.getId!(item)))
+    }
+  } else {
+    afterBoundary = eligible.slice(options.cursor.o)
+  }
+
   const pageNumber = options.cursor?.p ?? 1
-  const page = eligible.slice(offset, offset + options.limit)
-  const nextOffset = offset + page.length
-  const remaining = Math.max(0, eligible.length - nextOffset)
-  const nextCursor = remaining > 0
-    ? encodePageCursor({
-        q: options.fingerprint,
-        p: pageNumber + 1,
-        o: nextOffset,
-        s: options.sort,
-        u: snapshotUpdatedAt,
-      })
-    : null
+  const page = afterBoundary.slice(0, options.limit)
+  const nextOffset = (options.cursor?.o ?? 0) + page.length
+  const remaining = Math.max(0, afterBoundary.length - page.length)
+
+  let nextCursor: string | null = null
+  if (remaining > 0 && page.length > 0) {
+    const basePayload = {
+      q: options.fingerprint,
+      p: pageNumber + 1,
+      o: nextOffset,
+      s: options.sort,
+      u: snapshotUpdatedAt,
+    }
+    if (options.getBoundaryKey) {
+      const key = options.getBoundaryKey(page[page.length - 1]!)
+      if (isValidCursorBoundaryKey(key)) {
+        const encoded = encodePageCursor({ ...basePayload, k: key })
+        if (encoded.length <= MAX_CURSOR_BYTES) {
+          nextCursor = encoded
+        }
+      }
+    }
+    if (nextCursor === null && options.getId) {
+      const pageIds = page.map(options.getId).filter((id) => id.length > 0)
+      const seenIds = [...new Set([...(options.cursor?.seen ?? []), ...pageIds])]
+      nextCursor = buildBoundedSeenCursor(basePayload, seenIds)
+    }
+    if (nextCursor === null) {
+      nextCursor = encodePageCursor(basePayload)
+    }
+  }
 
   return {
     items: page,

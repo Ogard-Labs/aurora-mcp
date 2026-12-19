@@ -94,6 +94,7 @@ import {
 import {
   buildMcpComments,
   buildSavedViewRow,
+  createSavedViewPaginationBoundary,
   evaluateSavedViewCandidate,
   extractBacklinkSnippet,
   formatBacklinksText,
@@ -122,6 +123,9 @@ import {
 } from './taskStatuses.js'
 import { advanceRecurrenceChain, nextRecurrenceDue, recurrenceSuccessorId, liveRecurrenceSuccessor } from './taskRecurrence.js'
 import {
+  compareTaskToBoundary,
+  getTaskBoundaryKey,
+  isValidTaskBoundaryKey,
   matchesTaskFilters,
   readRecurrenceMarker,
   sortTaskRows,
@@ -1303,6 +1307,7 @@ async function executeToolCallUnsafe(
           fingerprint,
           sort: 'relevance',
           getUpdatedAt: (item) => item.updatedAt,
+          getId: (item) => item.id,
         })
         return {
           type: 'objects',
@@ -1385,6 +1390,7 @@ async function executeToolCallUnsafe(
             fingerprint,
             sort: 'relevance',
             getUpdatedAt: (source) => source.updatedAt,
+            getId: (source) => source.sourceId,
           })
           sources = page.items
           nextCursor = page.nextCursor
@@ -1592,6 +1598,10 @@ async function executeToolCallUnsafe(
           fingerprint,
           sort: 'backlinks',
           getUpdatedAt: (rel) => sourceObjectsById.get(rel.objectId)?.updated_at ?? null,
+          getId: (rel) => rel.objectId,
+          getBoundaryKey: (rel) => [rel.objectId],
+          isValidBoundaryKey: (boundary) => boundary.length === 1 && typeof boundary[0] === 'string',
+          compareBoundary: (rel, boundary) => rel.objectId.localeCompare(boundary[0] as string),
         })
 
         let contentMap = new Map<string, AuroraContentLookupEntry>()
@@ -1713,6 +1723,17 @@ async function executeToolCallUnsafe(
           fingerprint,
           sort: 'created_at',
           getUpdatedAt: (comment) => comment.updated_at,
+          getId: (comment) => comment.id,
+          getBoundaryKey: (comment) => [comment.created_at, comment.id],
+          isValidBoundaryKey: (boundary) => (
+            boundary.length === 2
+            && typeof boundary[0] === 'string'
+            && typeof boundary[1] === 'string'
+          ),
+          compareBoundary: (comment, boundary) => (
+            comment.created_at.localeCompare(boundary[0] as string)
+            || comment.id.localeCompare(boundary[1] as string)
+          ),
         })
 
         const notes: string[] = []
@@ -1776,6 +1797,17 @@ async function executeToolCallUnsafe(
           fingerprint,
           sort: 'owner_id',
           getUpdatedAt: (view) => view.ownerUpdatedAt,
+          getId: (view) => view.id,
+          getBoundaryKey: (view) => [view.ownerObjectId, view.id],
+          isValidBoundaryKey: (boundary) => (
+            boundary.length === 2
+            && typeof boundary[0] === 'string'
+            && typeof boundary[1] === 'string'
+          ),
+          compareBoundary: (view, boundary) => (
+            view.ownerObjectId.localeCompare(boundary[0] as string)
+            || view.id.localeCompare(boundary[1] as string)
+          ),
         })
         const encryptedViews = loaded.views.filter((view) => view.encrypted).length
         return {
@@ -1907,12 +1939,14 @@ async function executeToolCallUnsafe(
         }
 
         const sorted = sortSavedViewCandidates(matching, propsByObject, targetView)
+        const savedViewBoundary = createSavedViewPaginationBoundary(targetView, propsByObject)
         const page = paginateSnapshotItems(sorted, {
           limit: limit.value,
           cursor: cursorCheck.cursor,
           fingerprint,
           sort: 'view_sort',
           getUpdatedAt: (item) => item.updated_at,
+          ...savedViewBoundary,
         })
 
         const rows = page.items.map((item) => buildSavedViewRow(item, propsByObject.get(item.id) ?? [], {
@@ -2177,6 +2211,10 @@ async function executeToolCallUnsafe(
           fingerprint,
           sort,
           getUpdatedAt: (row) => row.updated_at,
+          getId: (row) => row.id,
+          getBoundaryKey: (row) => getTaskBoundaryKey(row, sort),
+          isValidBoundaryKey: (boundary) => isValidTaskBoundaryKey(boundary, sort),
+          compareBoundary: (row, boundary) => compareTaskToBoundary(row, boundary, sort),
         })
         const notes: string[] = []
         if (tasks.length >= PLANNING_TASKS_MAX) notes.push(`Only the ${PLANNING_TASKS_MAX} most recently updated tasks are searched.`)

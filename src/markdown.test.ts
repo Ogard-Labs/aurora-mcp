@@ -477,3 +477,157 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
   assert.match(mdTable, /C:\\\\path\\\\\\\|pipe/)
   assert.equal(tipTapDocToMarkdown(markdownToTipTapDoc(mdTable).document), mdTable)
 })
+
+test('tipTapDocToMarkdown escapes literal Markdown syntax and block prefixes for lossless round-trip', () => {
+  const literalParagraphs = [
+    '# literal heading and **literal asterisks**',
+    '## second heading with *stars* and _underscores_ and __double__',
+    'Literal ~~tildes~~, `backticks`, [not](https://aurora.ink), and ![not](https://example.com/a.png)',
+    'Windows path C:\\path\\to\\file and \\backslash and snake_case_stays_clean',
+    '> not a quote',
+    '- not a bullet',
+    '+ not a plus bullet',
+    '* not a star bullet',
+    '- [ ] not a checklist item',
+    '1. not an ordered list',
+    '2) not a paren list',
+    '---',
+    '***',
+    '___',
+    '```not code',
+    '~~~not code',
+    '| --- | --- |',
+    '--- | ---',
+  ]
+
+  const literalDoc = {
+    type: 'doc',
+    content: literalParagraphs.map((text) => ({
+      type: 'paragraph',
+      content: [{ type: 'text', text }],
+    })),
+  }
+
+  const md = tipTapDocToMarkdown(literalDoc)
+  assert.match(md, /^\\# literal heading and \\\*\\\*literal asterisks\\\*\\\*/m)
+  assert.match(md, /snake_case_stays_clean/)
+
+  const reparsed = markdownToTipTapDoc(md)
+  assert.deepEqual(reparsed.warnings, [])
+  assert.deepEqual(reparsed.document, literalDoc)
+  assert.equal(tipTapDocToMarkdown(reparsed.document), md)
+})
+
+test('marks with literal metacharacters, code spans, code blocks, and tables round-trip without over-escaping code', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 2 },
+        content: [{ type: 'text', text: 'Release ##' }],
+      },
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'a * b \\ c', marks: [{ type: 'bold' }] },
+          { type: 'text', text: ' ' },
+          { type: 'text', text: 'x * y', marks: [{ type: 'italic' }] },
+          { type: 'text', text: ' ' },
+          { type: 'text', text: 'old ~ new', marks: [{ type: 'strike' }] },
+          { type: 'text', text: ' ' },
+          { type: 'text', text: '*', marks: [{ type: 'bold' }, { type: 'italic' }] },
+          { type: 'text', text: ' ' },
+          { type: 'text', text: 'foo\\', marks: [{ type: 'bold' }] },
+        ],
+      },
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Wow!' },
+          { type: 'text', text: 'See [1]', marks: [{ type: 'link', attrs: { href: 'https://aurora.ink' } }] },
+          { type: 'text', text: ' and ' },
+          { type: 'text', text: 'bold * link', marks: [{ type: 'bold' }, { type: 'link', attrs: { href: '/object/obj-1' } }] },
+        ],
+      },
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Code: ' },
+          { type: 'text', text: '**raw** _code_ \\n `tick`', marks: [{ type: 'code' }] },
+        ],
+      },
+      {
+        type: 'bulletList',
+        content: [
+          { type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: '[ ] Not a checkbox' }] }] },
+        ],
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'md' },
+        content: [{ type: 'text', text: '# literal heading\n**not escaped** \\\\' }],
+      },
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Expr' }] }] },
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Code' }] }] },
+            ],
+          },
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '**lit** | C:\\a' }] }] },
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'a | b \\ c', marks: [{ type: 'code' }] }] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+
+  const md = tipTapDocToMarkdown(doc)
+  // Inline code and fenced codeBlock remain unescaped verbatim (no `\*` or `\\` injected into code).
+  assert.match(md, /`` \*\*raw\*\* _code_ \\n `tick` ``/)
+  assert.match(md, /```md\n# literal heading\n\*\*not escaped\*\* \\\\\n```/)
+  assert.match(md, /Wow\\!\[See \\\[1\\\]\]\(https:\/\/aurora\.ink\)/)
+
+  const reparsed = markdownToTipTapDoc(md)
+  assert.deepEqual(reparsed.warnings, [])
+  assert.deepEqual(reparsed.document, doc)
+  assert.equal(tipTapDocToMarkdown(reparsed.document), md)
+})
+
+test('read/edit/write Markdown round-trip preserves literal paragraph metacharacters through tools', async () => {
+  const state: PageState = { title: 'Literal', type: 'page', contentJson: null, updatedAt: OBJECT_UPDATED_AT, writes: [] }
+  await withPageBackend(state, async () => {
+    const literalText = '# literal heading and **literal asterisks**'
+    const setRes = await executeToolCall('set_content', { id: 'obj-1', text: literalText, format: 'text' }, WS)
+    assert.equal(setRes.type, 'content_set')
+
+    const readMd = await executeToolCall('get_object', { id: 'obj-1', format: 'markdown' }, WS)
+    assert.equal(readMd.type, 'object')
+    if (readMd.type !== 'object') return
+    assert.equal(readMd.content, '\\# literal heading and \\*\\*literal asterisks\\*\\*')
+
+    const updateRes = await executeToolCall('update_object', {
+      id: 'obj-1',
+      text: `${readMd.content}\n\n## Real Heading`,
+      format: 'markdown',
+      expected_updated_at: readMd.updated_at,
+    }, WS)
+    assert.equal(updateRes.type, 'object_updated')
+
+    assert.deepEqual(state.contentJson, {
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: literalText }] },
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Real Heading' }] },
+      ],
+    })
+  })
+})

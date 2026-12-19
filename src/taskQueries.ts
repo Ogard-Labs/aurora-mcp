@@ -11,7 +11,7 @@
  *   to another day.
  */
 import type { AuroraPlanningTask, AuroraTaskList, AuroraWorkspaceMember } from './auroraClient.js'
-import { decodePageCursor, encodePageCursor, queryFingerprint } from './pagination.js'
+import { decodePageCursor, encodePageCursor, queryFingerprint, type CursorBoundaryKey } from './pagination.js'
 import {
   isCompletedTaskStatus,
   isEncryptedMetadataValue,
@@ -197,10 +197,17 @@ export function matchesTaskFilters(row: TaskRow, filters: TaskFilters, statuses:
   return true
 }
 
+function taskPriorityRank(row: TaskRow): number {
+  return PRIORITY_RANK[row.priority?.trim().toLowerCase() ?? ''] ?? 4
+}
+
+function compareNullsLast(a: string | null, b: string | null): number {
+  return a === b ? 0 : a === null ? 1 : b === null ? -1 : a.localeCompare(b)
+}
+
 /** Sorted with the id as the last key, so a page boundary never moves between calls. */
 export function sortTaskRows(rows: TaskRow[], sort: TaskSort): TaskRow[] {
   const byId = (a: TaskRow, b: TaskRow) => a.id.localeCompare(b.id)
-  const nullsLast = (a: string | null, b: string | null) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : a.localeCompare(b))
   return [...rows].sort((a, b) => {
     if (sort === 'updated_at') {
       // Newest first, never-dated last.
@@ -210,11 +217,50 @@ export function sortTaskRows(rows: TaskRow[], sort: TaskSort): TaskRow[] {
       return b.updated_at.localeCompare(a.updated_at) || byId(a, b)
     }
     if (sort === 'priority') {
-      const rank = (row: TaskRow) => PRIORITY_RANK[row.priority?.trim().toLowerCase() ?? ''] ?? 4
-      return rank(a) - rank(b) || nullsLast(a.due_date, b.due_date) || byId(a, b)
+      return taskPriorityRank(a) - taskPriorityRank(b) || compareNullsLast(a.due_date, b.due_date) || byId(a, b)
     }
-    return nullsLast(a.due_date, b.due_date) || byId(a, b)
+    return compareNullsLast(a.due_date, b.due_date) || byId(a, b)
   })
+}
+
+export function getTaskBoundaryKey(row: TaskRow, sort: TaskSort): CursorBoundaryKey {
+  if (sort === 'updated_at') return [row.updated_at, row.id]
+  if (sort === 'priority') return [taskPriorityRank(row), row.due_date, row.id]
+  return [row.due_date, row.id]
+}
+
+export function isValidTaskBoundaryKey(boundary: CursorBoundaryKey, sort: TaskSort): boolean {
+  if (sort === 'priority') {
+    return boundary.length === 3
+      && typeof boundary[0] === 'number'
+      && (boundary[1] === null || typeof boundary[1] === 'string')
+      && typeof boundary[2] === 'string'
+  }
+  return boundary.length === 2
+    && (boundary[0] === null || typeof boundary[0] === 'string')
+    && typeof boundary[1] === 'string'
+}
+
+export function compareTaskToBoundary(row: TaskRow, boundary: CursorBoundaryKey, sort: TaskSort): number {
+  if (sort === 'updated_at') {
+    const boundaryUpdatedAt = boundary[0] as string | null
+    const boundaryId = boundary[1] as string
+    if (row.updated_at === boundaryUpdatedAt) return row.id.localeCompare(boundaryId)
+    if (row.updated_at === null) return 1
+    if (boundaryUpdatedAt === null) return -1
+    return boundaryUpdatedAt.localeCompare(row.updated_at) || row.id.localeCompare(boundaryId)
+  }
+  if (sort === 'priority') {
+    const boundaryRank = boundary[0] as number
+    const boundaryDueDate = boundary[1] as string | null
+    const boundaryId = boundary[2] as string
+    return (taskPriorityRank(row) - boundaryRank)
+      || compareNullsLast(row.due_date, boundaryDueDate)
+      || row.id.localeCompare(boundaryId)
+  }
+  const boundaryDueDate = boundary[0] as string | null
+  const boundaryId = boundary[1] as string
+  return compareNullsLast(row.due_date, boundaryDueDate) || row.id.localeCompare(boundaryId)
 }
 
 /** A fingerprint of a query's filters and sort, so a cursor is used only with the query that made it. */

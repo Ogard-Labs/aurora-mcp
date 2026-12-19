@@ -10,6 +10,7 @@
  * Computed properties (`formula` / `rollup`) are never evaluated or leaked from
  * stored shadow rows.
  */
+import { createHash } from 'node:crypto'
 import {
   E2EE_MARKER,
   RELATIVE_DATE_TOKENS,
@@ -25,7 +26,7 @@ import type {
   AuroraWorkspaceMember,
 } from './auroraClient.js'
 import type { ObjectTypeSchema } from './customDatabases.js'
-import { formatCursorFooter } from './pagination.js'
+import { formatCursorFooter, type CursorBoundaryKey } from './pagination.js'
 import { isEncryptedMetadataValue } from './taskStatuses.js'
 
 // ── Backlinks ────────────────────────────────────────────────────────────────
@@ -1025,6 +1026,85 @@ export function sortSavedViewCandidates(
     }
     return a.id.localeCompare(b.id)
   })
+}
+
+export function createSavedViewPaginationBoundary(
+  view: ParsedSavedView,
+  propsByObject: ReadonlyMap<string, readonly AuroraPropertyRecord[]>,
+): {
+  getId: (item: AuroraObjectRecord) => string
+  getBoundaryKey: (item: AuroraObjectRecord) => CursorBoundaryKey
+  isValidBoundaryKey: (boundary: CursorBoundaryKey) => boolean
+  compareBoundary: (item: AuroraObjectRecord, boundary: CursorBoundaryKey) => number
+} {
+  const computedKeys = computedColumnKeys(view.schema)
+  if (view.sorts.length === 0) {
+    if (view.sourceKind === 'collection' && !view.collectionQuery && view.manualIds.length > 0) {
+      const order = new Map(view.manualIds.map((id, index) => [id, index]))
+      return {
+        getId: (item) => item.id,
+        getBoundaryKey: (item) => ['manual', order.get(item.id) ?? null, item.id],
+        isValidBoundaryKey: (boundary) => (
+          boundary.length === 3
+          && boundary[0] === 'manual'
+          && (boundary[1] === null || typeof boundary[1] === 'number')
+          && typeof boundary[2] === 'string'
+        ),
+        compareBoundary: (item, boundary) => {
+          const itemIndex = order.get(item.id) ?? Number.MAX_SAFE_INTEGER
+          const boundaryIndex = (boundary[1] as number | null) ?? Number.MAX_SAFE_INTEGER
+          return (itemIndex - boundaryIndex) || item.id.localeCompare(boundary[2] as string)
+        },
+      }
+    }
+    return {
+      getId: (item) => item.id,
+      getBoundaryKey: (item) => ['updated', item.updated_at, item.id],
+      isValidBoundaryKey: (boundary) => (
+        boundary.length === 3
+        && boundary[0] === 'updated'
+        && typeof boundary[1] === 'string'
+        && typeof boundary[2] === 'string'
+      ),
+      compareBoundary: (item, boundary) => (
+        (boundary[1] as string).localeCompare(item.updated_at)
+        || item.id.localeCompare(boundary[2] as string)
+      ),
+    }
+  }
+
+  const sortTag = `sorts:${createHash('sha256').update(JSON.stringify(view.sorts)).digest('hex').slice(0, 12)}`
+  const expectedLength = view.sorts.length + 2
+  return {
+    getId: (item) => item.id,
+    getBoundaryKey: (item) => {
+      const props = propsByObject.get(item.id) ?? []
+      return [
+        sortTag,
+        ...view.sorts.map((rule) => sortKeyValue(rule.key, item, props, computedKeys)),
+        item.id,
+      ]
+    },
+    isValidBoundaryKey: (boundary) => (
+      boundary.length === expectedLength
+      && boundary[0] === sortTag
+      && boundary.every((entry) => typeof entry === 'string')
+    ),
+    compareBoundary: (item, boundary) => {
+      const props = propsByObject.get(item.id) ?? []
+      for (let i = 0; i < view.sorts.length; i += 1) {
+        const rule = view.sorts[i]!
+        const av = sortKeyValue(rule.key, item, props, computedKeys)
+        const bv = boundary[i + 1] as string
+        if (!av && !bv) continue
+        if (!av) return 1
+        if (!bv) return -1
+        const cmp = compareSortValues(av, bv)
+        if (cmp !== 0) return rule.dir === 'desc' ? -cmp : cmp
+      }
+      return item.id.localeCompare(boundary[expectedLength - 1] as string)
+    },
+  }
 }
 
 export function buildSavedViewRow(
