@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start by running `npx @ogard-labs/aurora-mcp doctor` (or `npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` / `aurora-mcp doctor`) with the same `AURORA_API_URL` and `AURORA_API_TOKEN` environment variables used by your MCP client. It checks API reachability, token validity and email verification, granted workspaces and scopes, a bounded read of one object per granted workspace, and workspace knowledge health, then prints generic actionable fixes and exits non-zero on failure.
+Start by running `npx @ogard-labs/aurora-mcp doctor` (or `npx -y @ogard-labs/aurora-mcp@0.5.0 doctor` / `aurora-mcp doctor`) with the same `AURORA_API_URL` and `AURORA_API_TOKEN` environment variables used by your MCP client. It checks API reachability, token validity and email verification, granted workspaces and scopes, a bounded read of one object per granted workspace, and workspace knowledge health, then prints generic actionable fixes and exits non-zero on failure.
 
 Never include an `aur_mcp_client_` or `aur_mcp_` token, workspace content, or production user data in
 logs, screenshots, issues, or support messages. Use the token fingerprint from
@@ -13,7 +13,7 @@ logs, screenshots, issues, or support messages. Use the token fingerprint from
 ```bash
 AURORA_API_URL=https://api.aurora.ink \
 AURORA_API_TOKEN=REDACTED \
-npx -y @ogard-labs/aurora-mcp@0.4.0 doctor
+npx -y @ogard-labs/aurora-mcp@0.5.0 doctor
 ```
 
 For a legacy `aur_mcp_` token, also pass `AURORA_WORKSPACE_ID`. `doctor` exits `0` when all checks pass (including advisory warnings such as an E2EE locked workspace index) and exits non-zero when configuration, reachability, authentication, email verification, grants, object reads, or knowledge health fail. Output is redacted and never prints tokens, emails, query strings, or workspace content.
@@ -38,7 +38,7 @@ For a legacy `aur_mcp_` token, also pass `AURORA_WORKSPACE_ID`. `doctor` exits `
 | Server exits with `AURORA_WORKSPACE_ID environment variable is required` | A legacy `aur_mcp_` token is missing its pinned workspace ID. | Copy it again from MCP Access. Client credentials must use `aur_mcp_client_` and omit this variable. |
 | Server exits with `AURORA_API_URL environment variable is required` | The API URL is missing. | Set it to `https://api.aurora.ink`. Do not add `/mcp`. |
 | Authentication is missing | `AURORA_API_TOKEN` was not passed to the child process. | Add the MCP token environment variable to the server entry. Do not use email/password authentication. |
-| Client shows no tools | The stdio process failed, is still connecting, or the client has stale configuration. | Inspect the client's MCP status, confirm the command is `npx -y @ogard-labs/aurora-mcp@0.4.0`, then restart the client. |
+| Client shows no tools | The stdio process failed, is still connecting, or the client has stale configuration. | Inspect the client's MCP status, confirm the command is `npx -y @ogard-labs/aurora-mcp@0.5.0`, then restart the client. |
 | JSON configuration will not load | Invalid JSON, usually a missing comma or an overwritten outer `mcpServers` object. | Validate the file as JSON and merge the server entry with existing entries. JSON cannot contain comments. |
 | Works in a terminal but not the desktop client | Desktop apps often use a different PATH and environment. | For client mode, pass the API URL and token; for legacy mode, also pass `AURORA_WORKSPACE_ID`. Restart the desktop app. |
 | Client credential reports an ambiguous workspace | The data call omitted a selector or an alias matches more than one grant. | Call `list_workspaces`, then pass one exact `workspace_id` or unambiguous `workspace_alias`. `list_workspaces` re-reads grants from AuroraCloud; a new grant does not require restarting the MCP process. |

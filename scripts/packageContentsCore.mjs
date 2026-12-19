@@ -14,7 +14,7 @@ const REQUIRED_PATHS = [
 
 export function validatePackageManifest({ name, version, bin, paths }) {
   assert.equal(name, '@ogard-labs/aurora-mcp', 'npm package name must be @ogard-labs/aurora-mcp')
-  assert.equal(version, '0.4.0', 'npm package version must be 0.4.0')
+  assert.equal(version, '0.5.0', 'npm package version must be 0.5.0')
   assert.deepEqual(bin, { 'aurora-mcp': 'dist/index.js' }, 'npm executable mapping is incorrect')
 
   for (const requiredPath of REQUIRED_PATHS) {

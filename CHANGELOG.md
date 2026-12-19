@@ -4,7 +4,16 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 ### Added
+
+- Visual artifacts, presentations, and canvas authoring tools (#76). Added
+  `get_artifact_capabilities`, `create_artifact`, `update_artifact`,
+  `create_presentation`, `update_presentation`, and `create_canvas`, along with
+  the `create-visual-artifact`, `create-interactive-tool`, and
+  `create-visual-deck` prompts and `aurora://guides/artifacts` /
+  `aurora://workspaces/{workspaceId}/guides/artifacts` resources.
 
 - Toolsets, read-only mode, and static documentation resources/prompts (#52).
   `AURORA_MCP_TOOLSETS` accepts a comma-separated list of toolsets (`core`,
@@ -129,6 +138,12 @@ All notable changes to this project are documented in this file.
   `update_object`) are deprecated and scheduled for removal in the next minor
   release (#52). Both remain in the default catalog and continue to work until
   then.
+
+### Security
+
+- Updated `@modelcontextprotocol/server` and `@modelcontextprotocol/client` to
+  `^2.3.1`, pinned `cross-spawn` to `>=7.1.1 <8`, and removed obsolete v1
+  transitive override pins (#77).
 
 ## [0.4.0] - 2026-10-29
 

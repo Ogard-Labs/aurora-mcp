@@ -1,7 +1,7 @@
 # Setup
 
 This guide connects a local MCP client to owner-approved AuroraCloud workspace
-grants with `@ogard-labs/aurora-mcp@0.4.0`. The server runs locally over
+grants with `@ogard-labs/aurora-mcp@0.5.0`. The server runs locally over
 stdio; it is not a hosted MCP endpoint.
 
 ## Requirements
@@ -69,7 +69,7 @@ Every new client entry provides these values:
 | `AURORA_MAX_RETRIES` | Optional safe retry count for transient `429`/`502`/`503`/`504`/timeout/network errors (default `2`, `0` disables, max `5`) |
 | `AURORA_MCP_DEBUG` | Optional; set `1` to log one redacted stderr line per AuroraCloud request (no tokens, emails, query values, or content) |
 
-For the `0.4.0` Obsidian importer, add these only after backing up the source
+For the `0.5.0` Obsidian importer, add these only after backing up the source
 vault and choosing a test destination:
 
 | Variable | Value |
@@ -87,7 +87,7 @@ Generic stdio configuration:
 ```json
 {
   "command": "npx",
-  "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+  "args": ["-y", "@ogard-labs/aurora-mcp@0.5.0"],
   "env": {
     "AURORA_API_URL": "https://api.aurora.ink",
     "AURORA_API_TOKEN": "REDACTED"
@@ -115,7 +115,7 @@ or committed configuration.
 ### Cursor
 
 One-click install:
-[Install in Cursor](https://cursor.com/en/install-mcp?name=aurora&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBvZ2FyZC1sYWJzL2F1cm9yYS1tY3BAMC40LjAiXSwiZW52Ijp7IkFVUk9SQV9BUElfVVJMIjoiaHR0cHM6Ly9hcGkuYXVyb3JhLmluayIsIkFVUk9SQV9BUElfVE9LRU4iOiJSRURBQ1RFRCJ9fQ%3D%3D)
+[Install in Cursor](https://cursor.com/en/install-mcp?name=aurora&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBvZ2FyZC1sYWJzL2F1cm9yYS1tY3BAMC41LjAiXSwiZW52Ijp7IkFVUk9SQV9BUElfVVJMIjoiaHR0cHM6Ly9hcGkuYXVyb3JhLmluayIsIkFVUk9SQV9BUElfVE9LRU4iOiJSRURBQ1RFRCJ9fQ%3D%3D)
 (uses Cursor's `cursor://anysphere.cursor-deeplink/mcp/install` flow; replace
 `REDACTED` with your `aur_mcp_client_` token before saving).
 
@@ -127,7 +127,7 @@ Or add the server manually to `~/.cursor/mcp.json` (global) or
   "mcpServers": {
     "aurora": {
       "command": "npx",
-      "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+      "args": ["-y", "@ogard-labs/aurora-mcp@0.5.0"],
       "env": {
         "AURORA_API_URL": "https://api.aurora.ink",
         "AURORA_API_TOKEN": "REDACTED"
@@ -146,9 +146,9 @@ commit `.cursor/mcp.json` containing a real token.
 ### VS Code
 
 One-click install:
-[Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.4.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
+[Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.5.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
 ·
-[Install in VS Code Insiders](https://insiders.vscode.dev/redirect?url=vscode-insiders%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.4.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
+[Install in VS Code Insiders](https://insiders.vscode.dev/redirect?url=vscode-insiders%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.5.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
 
 Or configure `.vscode/mcp.json` (workspace) or your user `mcp.json`. Using an
 `inputs` entry with `"password": true` prompts for `AURORA_API_TOKEN` instead of
@@ -168,7 +168,7 @@ writing it into the JSON file:
     "aurora": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+      "args": ["-y", "@ogard-labs/aurora-mcp@0.5.0"],
       "env": {
         "AURORA_API_URL": "https://api.aurora.ink",
         "AURORA_API_TOKEN": "${input:aurora_api_token}"
@@ -247,7 +247,7 @@ servers, then restart Claude Desktop:
   "mcpServers": {
     "aurora": {
       "command": "npx",
-      "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+      "args": ["-y", "@ogard-labs/aurora-mcp@0.5.0"],
       "env": {
         "AURORA_API_URL": "https://api.aurora.ink",
         "AURORA_WORKSPACE_ID": "WORKSPACE_ID",
@@ -265,7 +265,7 @@ claude mcp add --transport stdio --scope user \
   --env AURORA_API_URL=https://api.aurora.ink \
   --env AURORA_WORKSPACE_ID=WORKSPACE_ID \
   --env AURORA_API_TOKEN=REDACTED \
-  aurora -- npx -y @ogard-labs/aurora-mcp@0.4.0
+  aurora -- npx -y @ogard-labs/aurora-mcp@0.5.0
 ```
 
 Run `claude mcp get aurora` to inspect the saved entry.
@@ -277,7 +277,7 @@ codex mcp add \
   --env AURORA_API_URL=https://api.aurora.ink \
   --env AURORA_WORKSPACE_ID=WORKSPACE_ID \
   --env AURORA_API_TOKEN=REDACTED \
-  aurora -- npx -y @ogard-labs/aurora-mcp@0.4.0
+  aurora -- npx -y @ogard-labs/aurora-mcp@0.5.0
 ```
 
 Run `codex mcp get aurora` to inspect the saved entry.
@@ -301,7 +301,7 @@ workspace discovery without guessing a project. If a client has multiple
 grants, also set `AURORA_SMOKE_WORKSPACE_ID` when testing a project.
 
 If the process does not start or no tools appear, run
-`npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` and use
+`npx -y @ogard-labs/aurora-mcp@0.5.0 doctor` and use
 [Troubleshooting](troubleshooting.md). Do not paste the token into logs.
 
 After verification, give the connected assistant the packaged
