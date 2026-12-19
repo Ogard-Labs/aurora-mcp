@@ -2,9 +2,17 @@ import {
   ARTIFACT_RUNTIME_LIBS,
   ARTIFACT_THEME_MODES,
   ARTIFACT_TIERS,
+  KNOWLEDGE_HEALTH_RECOVERY_ACTIONS,
+  KNOWLEDGE_HEALTH_STATUSES,
   PRESENTATION_LAYOUTS,
   PRESENTATION_THEMES,
 } from './auroraContract.js'
+import {
+  DEFAULT_GET_OBJECT_MAX_CHARS,
+  GET_OBJECT_FIELDS,
+  MAX_GET_OBJECT_MAX_CHARS,
+  MAX_GET_OBJECT_OFFSET,
+} from './pagination.js'
 
 type JsonSchema = {
   type?: string | string[]
@@ -13,6 +21,8 @@ type JsonSchema = {
   description?: string
   minimum?: number
   maximum?: number
+  minItems?: number
+  maxItems?: number
   properties?: Record<string, JsonSchema>
   required?: string[]
   items?: JsonSchema
@@ -84,6 +94,12 @@ const TOOL_EFFECTS: Readonly<Record<string, McpToolEffect>> = {
   wiki_get_page: 'read',
   wiki_related: 'read',
   wiki_recent: 'read',
+  wiki_health: 'read',
+  wiki_reindex: 'write',
+  list_backlinks: 'read',
+  list_comments: 'read',
+  list_saved_views: 'read',
+  run_saved_view: 'read',
   get_object: 'read',
   list_workspace_members: 'read',
   list_task_lists: 'read',
@@ -117,11 +133,14 @@ const TOOL_EFFECTS: Readonly<Record<string, McpToolEffect>> = {
   get_obsidian_import_status: 'read',
   create_object: 'write',
   create_task: 'write',
+  quick_add_task: 'write',
+  create_tasks: 'write',
   update_task: 'write',
   update_object_title: 'write',
   update_object: 'write',
   set_content: 'write',
   append_block: 'write',
+  append_to_daily_note: 'write',
   set_property: 'write',
   delete_object: 'write',
   restore_object: 'write',
@@ -223,6 +242,68 @@ const EXPECTED_UPDATED_AT_INPUT: JsonSchema = {
 const DRY_RUN_INPUT: JsonSchema = {
   type: 'boolean',
   description: 'Optional. When true, nothing is written; the result shows what would change.',
+}
+
+const CONTENT_FORMAT_INPUT: JsonSchema = {
+  type: 'string',
+  enum: ['text', 'markdown'],
+  description: 'Optional. "text" (default, plain paragraphs) or "markdown" (converted to Aurora blocks; unsupported elements become plain paragraphs).',
+}
+
+const QUICK_ADD_PARSED_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    title: stringSchema,
+    due_date: nullableStringSchema,
+    priority: nullableStringSchema,
+    status: nullableStringSchema,
+    task_list: {
+      type: ['object', 'null'],
+      properties: { id: stringSchema, name: stringSchema },
+      required: ['id', 'name'],
+      additionalProperties: false,
+    },
+    assignees: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { id: stringSchema, name: nullableStringSchema },
+        required: ['id', 'name'],
+        additionalProperties: false,
+      },
+    },
+    labels: { type: 'array', items: stringSchema },
+    tokens: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['date', 'time', 'tag', 'assignee', 'priority', 'list', 'status'] },
+          text: stringSchema,
+          value: stringSchema,
+        },
+        required: ['kind', 'text', 'value'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['title', 'due_date', 'priority', 'status', 'task_list', 'assignees', 'labels', 'tokens'],
+  additionalProperties: false,
+}
+
+const TASK_BATCH_ITEM_RESULT_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    index: { type: 'integer', minimum: 0 },
+    title: nullableStringSchema,
+    status: { type: 'string', enum: ['created', 'error', 'skipped'] },
+    id: nullableStringSchema,
+    task_status: nullableStringSchema,
+    task_list_name: nullableStringSchema,
+    error: nullableStringSchema,
+  },
+  required: ['index', 'title', 'status', 'id', 'task_status', 'task_list_name', 'error'],
+  additionalProperties: false,
 }
 
 const OBJECT_SUMMARY_SCHEMA: JsonObjectSchema = {
@@ -682,6 +763,166 @@ const PROJECT_RESUME_SCHEMA: JsonObjectSchema = {
   additionalProperties: false,
 }
 
+const PAGINATED_OBJECTS_RESULT_SCHEMA = resultSchema('objects', {
+  objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA },
+  next_cursor: nullableStringSchema,
+  remaining: { type: 'integer', minimum: 1 },
+  note: stringSchema,
+}, ['objects', 'next_cursor'])
+
+const KNOWLEDGE_HEALTH_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: [...KNOWLEDGE_HEALTH_STATUSES] },
+    indexedObjectCount: { type: 'integer', minimum: 0 },
+    eligibleObjectCount: { type: 'integer', minimum: 0 },
+    staleObjectCount: { type: 'integer', minimum: 0 },
+    lastIndexedAt: nullableStringSchema,
+    semanticIndexingEnabled: { type: 'boolean' },
+    localEmbeddingStatus: { type: 'string', enum: ['not_configured', 'ready', 'unavailable'] },
+    recoveryActions: { type: 'array', items: { type: 'string', enum: [...KNOWLEDGE_HEALTH_RECOVERY_ACTIONS] } },
+  },
+  required: [
+    'status',
+    'indexedObjectCount',
+    'eligibleObjectCount',
+    'staleObjectCount',
+    'lastIndexedAt',
+    'semanticIndexingEnabled',
+    'localEmbeddingStatus',
+    'recoveryActions',
+  ],
+  additionalProperties: false,
+}
+
+const KNOWLEDGE_HEALTH_ADVICE_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: [...KNOWLEDGE_HEALTH_RECOVERY_ACTIONS] },
+    message: stringSchema,
+  },
+  required: ['action', 'message'],
+  additionalProperties: false,
+}
+
+const BACKLINK_ITEM_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    source_id: stringSchema,
+    title: nullableStringSchema,
+    snippet: nullableStringSchema,
+    deep_link: stringSchema,
+    object_type: stringSchema,
+    kind: { type: 'string', enum: ['link', 'relation'] },
+    encrypted: { type: 'boolean' },
+  },
+  required: ['source_id', 'title', 'snippet', 'deep_link'],
+  additionalProperties: false,
+}
+
+const COMMENT_ITEM_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    parent_id: nullableStringSchema,
+    block_id: nullableStringSchema,
+    anchor_text: nullableStringSchema,
+    anchor_encrypted: { type: 'boolean' },
+    author: {
+      type: 'object',
+      properties: {
+        id: nullableStringSchema,
+        name: nullableStringSchema,
+        email: nullableStringSchema,
+        is_guest: { type: 'boolean' },
+      },
+      required: ['id', 'name', 'email', 'is_guest'],
+      additionalProperties: false,
+    },
+    body: nullableStringSchema,
+    encrypted: { type: 'boolean' },
+    truncated: { type: 'boolean' },
+    resolved: { type: 'boolean' },
+    resolved_at: nullableStringSchema,
+    resolved_by: {
+      type: ['object', 'null'],
+      properties: { id: stringSchema, name: nullableStringSchema },
+      required: ['id', 'name'],
+      additionalProperties: false,
+    },
+    created_at: stringSchema,
+    updated_at: stringSchema,
+  },
+  required: [
+    'id',
+    'parent_id',
+    'block_id',
+    'anchor_text',
+    'author',
+    'body',
+    'encrypted',
+    'resolved',
+    'resolved_at',
+    'resolved_by',
+    'created_at',
+    'updated_at',
+  ],
+  additionalProperties: false,
+}
+
+const SAVED_VIEW_SUMMARY_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    name: nullableStringSchema,
+    source_kind: { type: 'string', enum: ['database', 'collection'] },
+    owner_object_id: stringSchema,
+    owner_title: nullableStringSchema,
+    mode: nullableStringSchema,
+    filter_count: { type: ['integer', 'null'], minimum: 0 },
+    filter_logic: { oneOf: [{ type: 'string', enum: ['and', 'or'] }, { type: 'null' }] },
+    sort_count: { type: ['integer', 'null'], minimum: 0 },
+    group_by: nullableStringSchema,
+    visible_properties: { type: 'array', items: stringSchema },
+    encrypted: { type: 'boolean' },
+  },
+  required: [
+    'id',
+    'name',
+    'source_kind',
+    'owner_object_id',
+    'owner_title',
+    'mode',
+    'filter_count',
+    'filter_logic',
+    'sort_count',
+    'group_by',
+    'visible_properties',
+    'encrypted',
+  ],
+  additionalProperties: false,
+}
+
+const SAVED_VIEW_ROW_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    title: nullableStringSchema,
+    type: stringSchema,
+    icon: nullableStringSchema,
+    updated_at: nullableStringSchema,
+    properties: { type: 'object', additionalProperties: stringSchema },
+    encrypted_fields: { type: 'array', items: stringSchema },
+  },
+  required: ['id', 'title', 'type', 'icon', 'updated_at', 'properties'],
+  additionalProperties: false,
+}
+
+const CURSOR_INPUT: JsonSchema = {
+  type: 'string',
+  description: 'Opaque pagination cursor returned as next_cursor by the previous page of this exact query',
+}
+
 const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   list_workspaces: [resultSchema('workspaces', {
     workspaces: {
@@ -702,19 +943,89 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
       },
     },
   }, ['workspaces'])],
-  search_objects: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  search: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  list_objects: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  list_recent: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  wiki_search: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
+  search_objects: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  search: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  list_objects: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  list_recent: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  wiki_search: [resultSchema('knowledge_sources', {
+    sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA },
+    next_cursor: nullableStringSchema,
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['sources', 'next_cursor'])],
   wiki_get_page: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
   wiki_related: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
-  wiki_recent: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
+  wiki_recent: [resultSchema('knowledge_sources', {
+    sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA },
+    note: stringSchema,
+  }, ['sources'])],
+  wiki_health: [resultSchema('knowledge_health', {
+    health: KNOWLEDGE_HEALTH_SCHEMA,
+    advice: { type: 'array', items: KNOWLEDGE_HEALTH_ADVICE_SCHEMA },
+    summary: stringSchema,
+  }, ['health', 'advice', 'summary'])],
+  wiki_reindex: [resultSchema('knowledge_reindex', {
+    reindexed_count: { type: 'integer', minimum: 0 },
+    failed_count: { type: 'integer', minimum: 0 },
+    health: KNOWLEDGE_HEALTH_SCHEMA,
+    advice: { type: 'array', items: KNOWLEDGE_HEALTH_ADVICE_SCHEMA },
+    summary: stringSchema,
+  }, ['reindexed_count', 'failed_count', 'health', 'advice', 'summary'])],
+  list_backlinks: [resultSchema('backlinks', {
+    target: {
+      type: 'object',
+      properties: { id: stringSchema, title: nullableStringSchema, type: stringSchema },
+      required: ['id', 'title', 'type'],
+      additionalProperties: false,
+    },
+    availability: { type: 'string', enum: ['available', 'encrypted_locked', 'not_indexed', 'unsupported_type', 'permission_denied'] },
+    backlinks: { type: 'array', items: BACKLINK_ITEM_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['target', 'availability', 'backlinks', 'next_cursor', 'total'])],
+  list_comments: [resultSchema('comments', {
+    object: {
+      type: 'object',
+      properties: { id: stringSchema, title: nullableStringSchema, type: stringSchema },
+      required: ['id', 'title', 'type'],
+      additionalProperties: false,
+    },
+    comments: { type: 'array', items: COMMENT_ITEM_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['object', 'comments', 'next_cursor', 'total'])],
+  list_saved_views: [resultSchema('saved_views', {
+    views: { type: 'array', items: SAVED_VIEW_SUMMARY_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['views', 'next_cursor', 'total'])],
+  run_saved_view: [resultSchema('saved_view_rows', {
+    view: SAVED_VIEW_SUMMARY_SCHEMA,
+    availability: { type: 'string', enum: ['available', 'encrypted_locked'] },
+    rows: { type: 'array', items: SAVED_VIEW_ROW_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    unevaluated_filters: { type: 'array', items: stringSchema },
+    note: stringSchema,
+  }, ['view', 'availability', 'rows', 'next_cursor', 'total'])],
   get_object: [resultSchema('object', {
     object: OBJECT_SUMMARY_SCHEMA,
     updated_at: stringSchema,
     availability: { type: 'string', enum: ['available', 'empty', 'encrypted_locked', 'permission_denied', 'not_found', 'unavailable'] },
     content: nullableStringSchema,
+    total_chars: { type: 'integer', minimum: 0 },
+    truncated: { type: 'boolean' },
+    offset: { type: 'integer', minimum: 0 },
+    next_offset: { type: ['integer', 'null'], minimum: 0 },
+    section: stringSchema,
+    fields: { type: 'array', items: { type: 'string', enum: [...GET_OBJECT_FIELDS] } },
     properties: { type: 'object', additionalProperties: stringSchema },
     computed_properties: {
       type: 'object',
@@ -733,11 +1044,6 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   }, [
     'object',
     'updated_at',
-    'availability',
-    'content',
-    'properties',
-    'computed_properties',
-    'computed_properties_status',
   ])],
   list_workspace_members: [resultSchema('members', {
     members: {
@@ -784,6 +1090,7 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
     },
     next_cursor: nullableStringSchema,
     total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
     note: stringSchema,
   }, ['tasks', 'next_cursor', 'total'])],
   get_task: [resultSchema('task', {
@@ -939,6 +1246,26 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
     status: nullableStringSchema,
     task_list_name: nullableStringSchema,
   }, ['id', 'title', 'status', 'task_list_name'])],
+  quick_add_task: [
+    resultSchema('task_quick_added', {
+      id: stringSchema,
+      title: stringSchema,
+      status: nullableStringSchema,
+      task_list_name: nullableStringSchema,
+      parsed: QUICK_ADD_PARSED_SCHEMA,
+      note: stringSchema,
+    }, ['id', 'title', 'status', 'task_list_name', 'parsed']),
+    resultSchema('quick_add_preview', {
+      parsed: QUICK_ADD_PARSED_SCHEMA,
+      note: stringSchema,
+    }, ['parsed']),
+  ],
+  create_tasks: [resultSchema('tasks_created', {
+    written: { type: 'boolean' },
+    created_count: { type: 'integer', minimum: 0 },
+    error_count: { type: 'integer', minimum: 0 },
+    results: { type: 'array', items: TASK_BATCH_ITEM_RESULT_SCHEMA },
+  }, ['written', 'created_count', 'error_count', 'results'])],
   update_task: [resultSchema('task_updated', {
     id: stringSchema,
     title: stringSchema,
@@ -959,6 +1286,12 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   ],
   set_content: [resultSchema('content_set', { id: stringSchema }, ['id']), DRY_RUN_SCHEMA],
   append_block: [resultSchema('content_appended', { id: stringSchema }, ['id'])],
+  append_to_daily_note: [resultSchema('daily_note_appended', {
+    id: stringSchema,
+    date: stringSchema,
+    object_type: stringSchema,
+    created: { type: 'boolean' },
+  }, ['id', 'date', 'object_type', 'created'])],
   set_property: [resultSchema('property_set', {
     objectId: stringSchema,
     key: stringSchema,
@@ -969,7 +1302,7 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
 }
 
 const NON_IDEMPOTENT_TOOLS = new Set([
-  'schedule_task_block', 'create_object', 'create_task', 'append_block',
+  'schedule_task_block', 'create_object', 'create_task', 'quick_add_task', 'create_tasks', 'append_block', 'append_to_daily_note',
   'create_template', 'create_from_template', 'import_obsidian_vault',
   'create_artifact', 'create_presentation', 'update_presentation', 'create_canvas',
 ])
@@ -999,60 +1332,65 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'search_objects',
-    description: 'Search for objects (pages, notes, tasks, etc.) in the workspace by title keyword.',
+    description: 'Search for objects (pages, notes, tasks, etc.) in the workspace by title keyword. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keyword to search for in object titles' },
         type: { type: 'string', description: 'Optional object type filter (page, note, task, etc.)' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 10, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
   },
   {
     name: 'search',
-    description: 'Alias for search_objects. Search workspace objects by title keyword.',
+    description: 'Deprecated: alias for search_objects, scheduled for removal in the next minor release. Use search_objects instead. Search workspace objects by title keyword. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keyword to search for in object titles' },
         type: { type: 'string', description: 'Optional object type filter (page, note, task, etc.)' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 10, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
   },
   {
     name: 'list_objects',
-    description: 'List objects in the workspace, optionally filtered by type.',
+    description: 'List objects in the workspace, optionally filtered by type. Supports stable cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         type: { type: 'string', description: 'Optional object type to filter by' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20)' },
+        cursor: CURSOR_INPUT,
       },
     },
   },
   {
     name: 'list_recent',
-    description: 'List the most recently updated objects in the workspace.',
+    description: 'List the most recently updated objects in the workspace. Supports stable cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         type: { type: 'string', description: 'Optional object type to filter by' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20)' },
+        cursor: CURSOR_INPUT,
       },
     },
   },
   {
     name: 'wiki_search',
-    description: 'Search workspace knowledge and return citation-ready sources.',
+    description: 'Search workspace knowledge and return citation-ready sources. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query to run against workspace knowledge' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
@@ -1092,12 +1430,103 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
     },
   },
   {
+    name: 'wiki_health',
+    description: 'Inspect workspace knowledge-index health (status, indexed/eligible/stale counts, embedding state) and plain-language recovery advice.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'wiki_reindex',
+    description: 'Repair stale or unindexed workspace knowledge documents (up to 25 per call) and return the reindexed count with refreshed health. Safe to repeat.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'list_backlinks',
+    description: 'List readable workspace objects that link to a target object, with a short snippet around each link. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Target object ID to find backlinks for' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum backlinks per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_snippet_chars: { type: 'integer', minimum: 20, maximum: 500, description: 'Maximum characters per backlink snippet (default 120, max 500)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_comments',
+    description: 'List comments on an object with author, timestamps, resolution state, and anchored block text. Encrypted comment bodies are flagged and never shown. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Object ID whose comments to list' },
+        include_resolved: { type: 'boolean', description: 'Include resolved comment threads (default true)' },
+        block_id: { type: 'string', description: 'Optional block ID to filter comments anchored to one block' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum comments per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_body_chars: { type: 'integer', minimum: 50, maximum: 10000, description: 'Maximum characters per comment body (default 2000, max 10000)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_saved_views',
+    description: 'List saved views configured on database and collection objects in the workspace. Encrypted view configs are flagged, not exposed. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_kind: { type: 'string', enum: ['database', 'collection'], description: 'Optional filter: database or collection' },
+        owner_object_id: { type: 'string', description: 'Optional database or collection object ID to inspect' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum saved views per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+      },
+    },
+  },
+  {
+    name: 'run_saved_view',
+    description: 'Execute a saved database or collection view query (filters, relative dates, sorts) and return bounded matching rows with cursor pagination. Encrypted values are flagged, not shown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        view_id: { type: 'string', description: 'Saved view ID returned by list_saved_views' },
+        owner_object_id: { type: 'string', description: 'Optional database or collection object ID (selects its default view if view_id and name are omitted)' },
+        name: { type: 'string', description: 'Optional saved view name (case-insensitive)' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum rows per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_value_chars: { type: 'integer', minimum: 20, maximum: 10000, description: 'Maximum characters per property value (default 500, max 10000)' },
+      },
+    },
+  },
+  {
     name: 'get_object',
-    description: 'Get the content, details, and properties of a specific object by its ID.',
+    description: 'Get metadata, properties, and/or bounded content of a specific object by ID. Supports max_chars, offset, section heading selection, and field filtering. Use format: "markdown" to preserve supported formatting.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
+        format: { type: 'string', enum: ['text', 'markdown'], description: 'Output format for content: "text" (default, plain text) or "markdown".' },
+        max_chars: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_GET_OBJECT_MAX_CHARS,
+          description: `Maximum content characters to return (default ${DEFAULT_GET_OBJECT_MAX_CHARS}, max ${MAX_GET_OBJECT_MAX_CHARS})`,
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_GET_OBJECT_OFFSET,
+          description: 'Character offset into the content (or selected section) to resume reading from (default 0)',
+        },
+        section: {
+          type: 'string',
+          description: 'Optional heading title to extract just that section before applying offset and max_chars',
+        },
+        fields: {
+          type: 'array',
+          items: { type: 'string', enum: [...GET_OBJECT_FIELDS] },
+          minItems: 1,
+          description: 'Optional subset of fields to fetch and return: metadata, properties, content (default: all three)',
+        },
       },
       required: ['id'],
     },
@@ -1686,6 +2115,50 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
     },
   },
   {
+    name: 'quick_add_task',
+    description: 'Create a task from a one-line quick-add string using Aurora\'s grammar (dates, times, #tags, @assignee, !priority, /list, *status) in English or Norwegian. Resolves lists, assignees, and statuses like create_task. Pass dry_run: true to inspect parsed fields without creating a task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'One-line quick-add text, e.g. "Call the plumber tomorrow 3pm #leak @kari !2 /Home *in progress"' },
+        time_zone: { type: 'string', description: 'Optional IANA time zone (e.g. "Europe/Oslo", "America/New_York") for resolving relative dates and times.' },
+        language: { type: 'string', enum: ['en', 'nb'], description: 'Language for date/time words: "en" (default) or "nb" (Norwegian Bokmål).' },
+        dry_run: { type: 'boolean', description: 'Optional. When true, parses the input and returns resolved fields without writing.' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'create_tasks',
+    description: 'Create up to 25 tasks in one call. Prevalidates every item before writing anything: if any item is invalid, nothing is written and every item is reported in results.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 25,
+          description: 'Ordered list of 1 to 25 task definitions to create.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Task title' },
+              status: { type: 'string', description: 'Task status from list_task_statuses. Unknown statuses are rejected.' },
+              priority: { type: 'string', description: 'Priority: Low, Medium, High, or Urgent' },
+              due_date: { type: 'string', description: 'Due date in ISO 8601 (e.g. 2026-04-15 or 2026-04-15T22:00)' },
+              assignees: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Assignee names, emails, or user IDs (array or comma-separated).' },
+              task_list: { type: 'string', description: 'Task list name or ID.' },
+              labels: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Labels/tags (array or comma-separated).' },
+              description: { type: 'string', description: 'Task description.' },
+            },
+            required: ['title'],
+          },
+        },
+      },
+      required: ['items'],
+    },
+  },
+  {
     name: 'update_task',
     description: 'Update an existing task. Only provided fields are changed. Empty strings/arrays clear optional fields. Completing a recurring task creates its next occurrence and reports it in next_occurrence.',
     inputSchema: {
@@ -1707,7 +2180,7 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'update_object_title',
-    description: 'Update the title of an existing object.',
+    description: 'Deprecated: scheduled for removal in the next minor release. Use update_object instead. Update the title of an existing object.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1719,14 +2192,15 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'update_object',
-    description: 'Update an existing object title and/or replace its plain-text content.',
+    description: 'Update an existing object title and/or replace its content (plain text by default, or Markdown with format: "markdown").',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
         title: { type: 'string', description: 'Optional new title' },
-        text: { type: 'string', description: 'Optional plain text content to replace the existing content' },
+        text: { type: 'string', description: 'Optional text or Markdown content to replace the existing content' },
         content: { type: 'string', description: 'Alias for text' },
+        format: CONTENT_FORMAT_INPUT,
         expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
         dry_run: DRY_RUN_INPUT,
       },
@@ -1735,12 +2209,13 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'set_content',
-    description: 'Set the text content of an object. The text is converted to a structured document format.',
+    description: 'Set the content of an object from plain text (default) or Markdown (format: "markdown").',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
-        text: { type: 'string', description: 'Plain text content (newlines become paragraphs)' },
+        text: { type: 'string', description: 'Plain text (newlines become paragraphs) or Markdown when format is "markdown"' },
+        format: CONTENT_FORMAT_INPUT,
         expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
         dry_run: DRY_RUN_INPUT,
       },
@@ -1749,15 +2224,30 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'append_block',
-    description: 'Append plain text to the end of an object as one or more paragraph blocks.',
+    description: 'Append plain text (default) or Markdown blocks (format: "markdown") to the end of an object without replacing existing blocks.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
-        text: { type: 'string', description: 'Plain text to append (newlines become paragraphs)' },
+        text: { type: 'string', description: 'Plain text (newlines become paragraphs) or Markdown when format is "markdown"' },
         content: { type: 'string', description: 'Alias for text' },
+        format: CONTENT_FORMAT_INPUT,
       },
       required: ['id', 'text'],
+    },
+  },
+  {
+    name: 'append_to_daily_note',
+    description: 'Find or create the daily note for a date (default today in time_zone) using Aurora\'s daily-note identity (YYYY-MM-DD title, type "daily" or legacy "note") and append paragraphs or Markdown blocks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to append to the daily note (newlines become paragraphs, or structured blocks when format is "markdown").' },
+        date: { type: 'string', description: 'Optional date formatted YYYY-MM-DD. Defaults to today in time_zone (or the server local time zone).' },
+        time_zone: { type: 'string', description: 'Optional IANA time zone (e.g. "Europe/Oslo") used when date is omitted.' },
+        format: CONTENT_FORMAT_INPUT,
+      },
+      required: ['text'],
     },
   },
   {
@@ -1846,21 +2336,33 @@ export function getMcpToolCoverageAudit(): McpToolCoverageAudit {
         id: 'knowledge',
         label: 'Knowledge search and source lookup',
         status: 'covered',
-        implementedTools: ['wiki_search', 'wiki_get_page', 'wiki_related', 'wiki_recent', 'get_object'],
+        implementedTools: [
+          'wiki_search',
+          'wiki_get_page',
+          'wiki_related',
+          'wiki_recent',
+          'wiki_health',
+          'wiki_reindex',
+          'list_backlinks',
+          'list_comments',
+          'list_saved_views',
+          'run_saved_view',
+          'get_object',
+        ],
         missingTools: [],
       },
       {
         id: 'tasks',
         label: 'Task triage and planning',
         status: 'covered',
-        implementedTools: ['list_task_lists', 'list_task_statuses', 'list_tasks', 'get_task', 'create_task', 'update_task'],
+        implementedTools: ['list_task_lists', 'list_task_statuses', 'list_tasks', 'get_task', 'create_task', 'quick_add_task', 'create_tasks', 'update_task'],
         missingTools: [],
       },
       {
         id: 'objects',
         label: 'Object CRUD',
         status: 'covered',
-        implementedTools: ['search_objects', 'list_objects', 'list_recent', 'create_object', 'update_object', 'append_block', 'delete_object', 'restore_object'],
+        implementedTools: ['search_objects', 'list_objects', 'list_recent', 'create_object', 'update_object', 'append_block', 'append_to_daily_note', 'delete_object', 'restore_object'],
         missingTools: [],
       },
       {

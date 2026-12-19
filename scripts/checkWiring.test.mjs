@@ -7,6 +7,7 @@ test('check runs docs contracts and normal NodeNext typechecking', async () => {
   const tsconfig = JSON.parse(await readFile(new URL('../tsconfig.json', import.meta.url), 'utf8'))
 
   assert.equal(pkg.scripts['test:docs'], 'node --test scripts/docsContract.test.mjs')
+  assert.match(pkg.scripts['test:contracts'], /scripts\/releaseWorkflow\.test\.mjs/)
   assert.equal(pkg.scripts.typecheck, 'tsc --noEmit')
   assert.match(pkg.scripts.check, /pnpm test:docs/)
   assert.match(pkg.scripts.check, /pnpm typecheck/)
@@ -24,6 +25,6 @@ test('scoped npm package is configured for synchronized npm and GitHub releases'
   assert.match(releaseWorkflow, /npm publish --provenance --access public/)
   assert.match(
     releaseWorkflow,
-    /gh release create "\$GITHUB_REF_NAME" --verify-tag --generate-notes --title "\$GITHUB_REF_NAME"/,
+    /gh release create "\$GITHUB_REF_NAME" --verify-tag --generate-notes --title "\$GITHUB_REF_NAME" aurora\.mcpb aurora\.mcpb\.sha256/,
   )
 })

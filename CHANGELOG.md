@@ -6,6 +6,58 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Toolsets, read-only mode, and static documentation resources/prompts (#52).
+  `AURORA_MCP_TOOLSETS` accepts a comma-separated list of toolsets (`core`,
+  `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`,
+  `obsidian`, `artifacts`, `meta`; unset or `all` keeps the full catalog
+  unchanged) and `AURORA_MCP_READ_ONLY=1` hides every write tool and refuses
+  calls to them with `permission_denied`. Both are enforced on `tools/list` and
+  `tools/call`, fail startup closed on invalid values, are exposed in
+  `mcpb/manifest.json` user config, and are documented as server-enforced
+  presets in `docs/agent-profiles.md` and `docs/tools.md`. Static reference
+  content is now also served as `aurora://guides/tool-coverage`,
+  `aurora://guides/workflow-recipes`, and
+  `aurora://guides/custom-database-recipes` resources and matching prompts
+  (`mcp_tool_coverage`, `mcp_workflow_recipes`, `custom_database_recipes`),
+  while keeping the three tools in the `meta` toolset for clients without
+  resource or prompt support.
+
+- Install experience and `.mcpb` release attachments (#59). The release
+  workflow now builds `aurora.mcpb`, generates and verifies
+  `aurora.mcpb.sha256`, supports a tag-free read-only `workflow_dispatch` dry
+  run that checks attachment readiness without publishing, and attaches both
+  files to tagged GitHub Releases (`v*` tags remain the only publish trigger).
+  `README.md` links the latest `.mcpb` download, `docs/setup.md` adds Cursor
+  and VS Code sections with JSON configs and one-click install links, and
+  `scripts/docsContract.test.mjs` checks the pinned package version across
+  every install snippet and link.
+
+- Cursor pagination, bounded reads, and unified cursors (#53). List, search,
+  and task tools share snapshot-pinned cursor pagination past 50 results via
+  AuroraCloud search and `read:objects` title-search pagination, and
+  `get_object` adds `max_chars`, `offset`, `section`, and `fields` selection
+  compatible with both plain text and Markdown output.
+
+- Knowledge index health, reindex, and read context (#54, #61). Added
+  `wiki_health`, `wiki_reindex`, `list_backlinks`, `list_comments`,
+  `list_saved_views`, and `run_saved_view` with E2EE and teamspace safety.
+
+- Quick capture and Markdown authoring (#55, #56). Added `quick_add_task`,
+  `create_tasks`, and guarded `append_to_daily_note`, plus `format: "markdown"`
+  input/output across `get_object`, `set_content`, `update_object`, and
+  `append_block` with non-doc and optimistic-revision protection.
+
+- Bounded retries, redacted diagnostics, and `aurora-mcp doctor` (#57, #58).
+  Safe requests retry on `429`/`5xx` within a deadline honoring `Retry-After`
+  without duplicating user writes; MCP `logging`, `AURORA_MCP_DEBUG=1`, and
+  `aurora-mcp doctor` redact all Aurora and OAuth token prefixes and secrets.
+
+- Opt-in remote Streamable HTTP transport with AuroraCloud OAuth 2.1 (#60).
+  Supports both Aurora-hosted and self-hosted MCP deployments with protected
+  resource metadata discovery, per-tool scope enforcement, toolset/read-only
+  filtering, and per-client isolation; disabled by default
+  (`AURORA_MCP_HTTP_ENABLED=false`).
+
 - AuroraCloud drift guard (#49). Every AuroraCloud data shape the server
   relies on now lives in one contract file, `src/auroraContract.ts`, with the
   auroradocs file and source text that define it. `scripts/auroraDrift.mjs`
@@ -70,6 +122,13 @@ All notable changes to this project are documented in this file.
   Obsidian import) are not.
 - `openWorldHint` is now `false` for every tool: each one works on the
   person's own Aurora workspace or local vault, not the open web.
+
+### Deprecated
+
+- `search` (alias for `search_objects`) and `update_object_title` (subset of
+  `update_object`) are deprecated and scheduled for removal in the next minor
+  release (#52). Both remain in the default catalog and continue to work until
+  then.
 
 ## [0.4.0] - 2026-10-29
 

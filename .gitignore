@@ -3,5 +3,6 @@ dist/
 .turbo/
 *.tgz
 aurora.mcpb
+aurora.mcpb.sha256
 auroradocs.mcpb
 .mcpb-staging/

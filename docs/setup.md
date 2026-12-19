@@ -9,8 +9,9 @@ stdio; it is not a hosted MCP endpoint.
 - Node.js 20 or newer, with `npx` available to the MCP client
 - an Aurora account and an AuroraCloud-backed workspace
 - workspace owner or admin permission to create an MCP key
-- Claude Desktop, Claude Code, Codex, or another stdio-capable MCP client.
-  Claude Desktop can install the `.mcpb` bundle instead of a JSON server entry.
+- Claude Desktop, Claude Code, Codex, Cursor, VS Code, or another stdio-capable
+  MCP client. Claude Desktop can install the `.mcpb` bundle instead of a JSON
+  server entry.
 
 Browser-only and Local folders workspaces are not supported.
 
@@ -62,6 +63,11 @@ Every new client entry provides these values:
 | --- | --- |
 | `AURORA_API_URL` | `https://api.aurora.ink` |
 | `AURORA_API_TOKEN` | the one-time `aur_mcp_client_` credential |
+| `AURORA_MCP_TOOLSETS` | Optional comma-separated toolset list (`core`, `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`, `obsidian`, `artifacts`, `meta`); leave empty for all toolsets |
+| `AURORA_MCP_READ_ONLY` | Optional `1` (or `true`) to hide every write tool and refuse write calls; defaults to `0` |
+| `AURORA_REQUEST_TIMEOUT_MS` | Optional per-request timeout budget in milliseconds (default `30000`, `0` disables) |
+| `AURORA_MAX_RETRIES` | Optional safe retry count for transient `429`/`502`/`503`/`504`/timeout/network errors (default `2`, `0` disables, max `5`) |
+| `AURORA_MCP_DEBUG` | Optional; set `1` to log one redacted stderr line per AuroraCloud request (no tokens, emails, query values, or content) |
 
 For the `0.4.0` Obsidian importer, add these only after backing up the source
 vault and choosing a test destination:
@@ -89,16 +95,93 @@ Generic stdio configuration:
 }
 ```
 
-Claude Desktop can install a local `.mcpb` bundle instead of that JSON. From a
-checkout run `pnpm pack:mcpb`, then in Claude Desktop open **Settings →
-Extensions → Advanced settings → Install Extension…** and choose
-`aurora.mcpb`. Enter the API URL and MCP token there. The token is stored
-in the OS keychain. Optional fields authorize one Obsidian vault and a private
-state directory.
+Claude Desktop can install the `.mcpb` bundle instead of that JSON. Download
+[`aurora.mcpb`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb)
+(and verify its SHA-256 against
+[`aurora.mcpb.sha256`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb.sha256))
+from the [latest GitHub Release](https://github.com/Ogard-Labs/aurora-mcp/releases/latest),
+or build it locally from a checkout with `pnpm pack:mcpb`. In Claude Desktop
+open **Settings → Extensions → Advanced settings → Install Extension…** and
+choose `aurora.mcpb`. Enter the API URL and MCP token there. The token is stored
+in the OS keychain. Optional fields authorize one Obsidian vault, set a private
+state directory, narrow `AURORA_MCP_TOOLSETS`, and enable
+`AURORA_MCP_READ_ONLY`.
 
 For Hermes and OpenClaw, restrict exposed tools to the read-only profile in
-[Agent profiles](agent-profiles.md). Never expose the credential to an agent
-prompt, logs, or committed configuration.
+[Agent profiles](agent-profiles.md) using `AURORA_MCP_TOOLSETS` and
+`AURORA_MCP_READ_ONLY=1`. Never expose the credential to an agent prompt, logs,
+or committed configuration.
+
+### Cursor
+
+One-click install:
+[Install in Cursor](https://cursor.com/en/install-mcp?name=aurora&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBvZ2FyZC1sYWJzL2F1cm9yYS1tY3BAMC40LjAiXSwiZW52Ijp7IkFVUk9SQV9BUElfVVJMIjoiaHR0cHM6Ly9hcGkuYXVyb3JhLmluayIsIkFVUk9SQV9BUElfVE9LRU4iOiJSRURBQ1RFRCJ9fQ%3D%3D)
+(uses Cursor's `cursor://anysphere.cursor-deeplink/mcp/install` flow; replace
+`REDACTED` with your `aur_mcp_client_` token before saving).
+
+Or add the server manually to `~/.cursor/mcp.json` (global) or
+`.cursor/mcp.json` (workspace):
+
+```json
+{
+  "mcpServers": {
+    "aurora": {
+      "command": "npx",
+      "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+      "env": {
+        "AURORA_API_URL": "https://api.aurora.ink",
+        "AURORA_API_TOKEN": "REDACTED"
+      }
+    }
+  }
+}
+```
+
+Add optional `AURORA_MCP_TOOLSETS` (for example `"core,projects,knowledge,tasks"`)
+and `AURORA_MCP_READ_ONLY` (`"1"`) under `env` to narrow exposed tools or enforce
+read-only mode at the server. For a legacy workspace `aur_mcp_` token, also add
+`AURORA_WORKSPACE_ID`. Protect `~/.cursor/mcp.json` as a credential and never
+commit `.cursor/mcp.json` containing a real token.
+
+### VS Code
+
+One-click install:
+[Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.4.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
+·
+[Install in VS Code Insiders](https://insiders.vscode.dev/redirect?url=vscode-insiders%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522aurora%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540ogard-labs%252Faurora-mcp%25400.4.0%2522%255D%252C%2522env%2522%253A%257B%2522AURORA_API_URL%2522%253A%2522https%253A%252F%252Fapi.aurora.ink%2522%252C%2522AURORA_API_TOKEN%2522%253A%2522%2524%257Binput%253Aaurora_api_token%257D%2522%257D%252C%2522inputs%2522%253A%255B%257B%2522id%2522%253A%2522aurora_api_token%2522%252C%2522type%2522%253A%2522promptString%2522%252C%2522description%2522%253A%2522Aurora%2520MCP%2520token%2522%252C%2522password%2522%253Atrue%257D%255D%257D)
+
+Or configure `.vscode/mcp.json` (workspace) or your user `mcp.json`. Using an
+`inputs` entry with `"password": true` prompts for `AURORA_API_TOKEN` instead of
+writing it into the JSON file:
+
+```json
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "aurora_api_token",
+      "description": "Aurora MCP token",
+      "password": true
+    }
+  ],
+  "servers": {
+    "aurora": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@ogard-labs/aurora-mcp@0.4.0"],
+      "env": {
+        "AURORA_API_URL": "https://api.aurora.ink",
+        "AURORA_API_TOKEN": "${input:aurora_api_token}"
+      }
+    }
+  }
+}
+```
+
+Add optional `AURORA_MCP_TOOLSETS` (for example `"core,projects,knowledge,tasks"`)
+and `AURORA_MCP_READ_ONLY` (`"1"`) under `env` to narrow exposed tools or enforce
+read-only mode at the server. For a legacy workspace `aur_mcp_` token, also add
+`AURORA_WORKSPACE_ID` under `env`.
 
 ## Legacy workspace token migration window
 
@@ -217,7 +300,8 @@ The optional development smoke test accepts either mode. Set
 workspace discovery without guessing a project. If a client has multiple
 grants, also set `AURORA_SMOKE_WORKSPACE_ID` when testing a project.
 
-If the process does not start or no tools appear, use
+If the process does not start or no tools appear, run
+`npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` and use
 [Troubleshooting](troubleshooting.md). Do not paste the token into logs.
 
 After verification, give the connected assistant the packaged

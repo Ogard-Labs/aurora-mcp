@@ -18,9 +18,11 @@ also apply the bounded [read-only agent profiles](docs/agent-profiles.md).
 - Node.js 20 or newer
 - an Aurora account with an AuroraCloud-backed workspace
 - permission to create an MCP token for that workspace
-- a supported local MCP client: Claude Desktop, Claude Code, Codex, or another
-  client that can start a stdio server. Claude Desktop can also install the
-  `.mcpb` bundle from this repository instead of editing JSON.
+- a supported local MCP client: Claude Desktop, Claude Code, Codex, Cursor, VS
+  Code, or another client that can start a stdio server. Claude Desktop can also
+  install the `.mcpb` bundle from the
+  [latest GitHub Release](https://github.com/Ogard-Labs/aurora-mcp/releases/latest)
+  instead of editing JSON.
 
 Browser-only workspaces and Local folders workspaces are not AuroraCloud MCP
 destinations. By default the server does not read a browser tab or local
@@ -101,6 +103,11 @@ New client credentials require these environment variables:
 | `AURORA_API_TOKEN` | the one-time `aur_mcp_client_` credential |
 | `AURORA_OBSIDIAN_VAULT_ROOT` | optional absolute path authorizing read-only analysis of one Obsidian vault |
 | `AURORA_MCP_STATE_DIR` | optional private plan/journal directory outside that vault |
+| `AURORA_MCP_TOOLSETS` | optional comma-separated toolsets (`core`, `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`, `obsidian`, `artifacts`, `meta`); unset enables all |
+| `AURORA_MCP_READ_ONLY` | optional `1` (or `true`) to hide and refuse all write tools; unset or `0` allows configured writes |
+| `AURORA_REQUEST_TIMEOUT_MS` | optional request timeout budget in ms (default `30000`, `0` disables) |
+| `AURORA_MAX_RETRIES` | optional safe retry count (default `2`, `0` disables, max `5`) |
+| `AURORA_MCP_DEBUG` | optional; set `1` for redacted per-request stderr diagnostics |
 
 Do not set `AURORA_WORKSPACE_ID` for a client credential. The server discovers
 only its owner-approved grants with `list_workspaces`; each data call then
@@ -112,11 +119,17 @@ MCP-token authentication only.
 
 ### Claude Desktop
 
-For one-click install, pack `aurora.mcpb` with `pnpm pack:mcpb` and install
-it from Claude Desktop **Settings → Extensions → Advanced settings → Install
+For one-click install, download
+[`aurora.mcpb`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb)
+(with checksum
+[`aurora.mcpb.sha256`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb.sha256))
+from the [latest GitHub Release](https://github.com/Ogard-Labs/aurora-mcp/releases/latest),
+or pack it locally from a checkout with `pnpm pack:mcpb`. Install `aurora.mcpb`
+from Claude Desktop **Settings → Extensions → Advanced settings → Install
 Extension…**. The extension asks for the AuroraCloud API URL and the MCP token
 (the token is stored in the OS keychain). Optional fields authorize one Obsidian
-vault and a private plan/journal directory.
+vault, set a private plan/journal directory, select `AURORA_MCP_TOOLSETS`, and
+enable `AURORA_MCP_READ_ONLY`.
 
 To configure it by hand, open Claude Desktop's developer settings and edit its
 MCP configuration. Add this server under `mcpServers`, preserving any servers
@@ -169,6 +182,14 @@ codex mcp add \
 ```
 
 Run `codex mcp get aurora` to inspect the saved entry.
+
+### Cursor and VS Code
+
+See [Setup guide — Cursor](docs/setup.md#cursor) and
+[Setup guide — VS Code](docs/setup.md#vs-code) for one-click install links,
+`mcp.json` snippets pinned to `@ogard-labs/aurora-mcp@0.4.0`, password-prompted
+VS Code token inputs, and optional `AURORA_MCP_TOOLSETS` /
+`AURORA_MCP_READ_ONLY` configuration.
 
 ### Other stdio clients
 
@@ -249,8 +270,9 @@ attachments even when vault content links to them.
 5. Only then extend that workspace grant with any optional read scopes the
    workflow genuinely needs.
 
-If the connection fails, see [Troubleshooting](docs/troubleshooting.md). Never
-paste the raw token into logs or bug reports.
+If the connection fails, run `npx -y @ogard-labs/aurora-mcp@0.4.0 doctor` and
+see [Troubleshooting](docs/troubleshooting.md). Never paste the raw token into
+logs or bug reports.
 
 ## Manage and revoke access
 
@@ -272,9 +294,13 @@ the old token. Tokens cannot be extended or recovered.
 
 ## Security model
 
-- The MCP protocol process is local and stdio-only; Aurora does not provide
-  a hosted MCP HTTP, SSE, or OAuth endpoint. The server speaks MCP 2026-07-28
-  and still serves 2025-era stdio clients.
+- By default the MCP protocol process is local over stdio and does not listen
+  on a network port. An opt-in stateless Streamable HTTP resource server
+  (`aurora-mcp serve --http`, disabled by default with
+  `AURORA_MCP_HTTP_ENABLED=false`) is also available for Aurora-hosted and
+  self-hosted deployments backed by AuroraCloud OAuth 2.1 (see
+  [Remote Streamable HTTP](docs/remote-http.md)). The server speaks MCP
+  2026-07-28 and still serves 2025-era stdio clients.
 - AuroraCloud checks workspace membership, token scopes, the member's current
   role, expiry, revocation, rate limits, and audit events on requests.
 - E2EE content that is locked or unavailable is reported that way. The server
@@ -293,6 +319,7 @@ report a vulnerability, follow [SECURITY.md](SECURITY.md).
 - [Hermes and OpenClaw agent profiles](docs/agent-profiles.md)
 - [Agent planning and knowledge roadmap](docs/agent-planning-knowledge-roadmap.md)
 - [Security boundaries](docs/security.md)
+- [Remote Streamable HTTP (OAuth 2.1)](docs/remote-http.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

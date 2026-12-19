@@ -196,7 +196,26 @@ test('public docs use only the canonical scoped npm package', async () => {
 
   assert.match(docs, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0/)
   assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp@/)
+  assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp\s+doctor/)
   assert.doesNotMatch(docs, /npx -y auroradocs-mcp(?:@|\s|`)/)
+})
+
+test('troubleshooting starts with doctor using the canonical package name and documents debug and retries', async () => {
+  const troubleshooting = await readFile(new URL('../docs/troubleshooting.md', import.meta.url), 'utf8')
+  const opening = troubleshooting.split('\n').slice(0, 6).join('\n')
+
+  assert.match(opening, /npx @ogard-labs\/aurora-mcp doctor/)
+  assert.match(opening, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0 doctor/)
+  for (const text of [
+    'AURORA_MCP_DEBUG=1',
+    'AURORA_MAX_RETRIES',
+    'AURORA_REQUEST_TIMEOUT_MS',
+    'logging/setLevel',
+    'notifications/message',
+    'Retry-After',
+  ]) {
+    assert.ok(troubleshooting.includes(text), `docs/troubleshooting.md is missing required text: ${text}`)
+  }
 })
 
 test('public docs distinguish search scopes and role-specific emergency revocation', async () => {
@@ -389,4 +408,179 @@ test('publication audit contains only public-safe repository context', async () 
   ]) {
     assert.ok(audit.includes(requiredText), `PUBLICATION_AUDIT.md is missing: ${requiredText}`)
   }
+})
+
+test('every install snippet and one-click install link pins the current package version (#59)', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const expectedSpec = `@ogard-labs/aurora-mcp@${pkg.version}`
+  const docs = await Promise.all([
+    ['README.md', readFile(new URL('../README.md', import.meta.url), 'utf8')],
+    ['docs/setup.md', readFile(new URL('../docs/setup.md', import.meta.url), 'utf8')],
+    ['docs/troubleshooting.md', readFile(new URL('../docs/troubleshooting.md', import.meta.url), 'utf8')],
+    ['SECURITY.md', readFile(new URL('../SECURITY.md', import.meta.url), 'utf8')],
+  ].map(async ([name, promise]) => [name, await promise]))
+
+  let checkedSnippets = 0
+  for (const [name, content] of docs) {
+    for (const match of content.matchAll(/@ogard-labs\/aurora-mcp@([^\s`"',)\]}]+)/g)) {
+      assert.equal(match[1], pkg.version, `${name} pins stale package version ${match[1]} instead of ${pkg.version}`)
+    }
+    assert.doesNotMatch(
+      content,
+      /npx\s+-y\s+@ogard-labs\/aurora-mcp(?!@)/,
+      `${name} has an unpinned npx install snippet`,
+    )
+    assert.doesNotMatch(
+      content,
+      /"@ogard-labs\/aurora-mcp"/,
+      `${name} has an unpinned JSON package argument`,
+    )
+
+    for (const fence of content.matchAll(/```(?:json|bash)\n([\s\S]*?)```/g)) {
+      const body = fence[1]
+      if (!body.includes('@ogard-labs/aurora-mcp')) continue
+      checkedSnippets += 1
+      assert.ok(body.includes(expectedSpec), `${name} install snippet does not pin ${expectedSpec}`)
+    }
+  }
+  assert.ok(checkedSnippets >= 9, `expected at least 9 install snippets, found ${checkedSnippets}`)
+
+  const setup = docs.find(([name]) => name === 'docs/setup.md')[1]
+
+  const cursorLinks = [...setup.matchAll(/https:\/\/cursor\.com\/en\/install-mcp\?[^\s)]+/g)]
+  assert.equal(cursorLinks.length, 1, 'docs/setup.md must include one Cursor one-click install link')
+  const cursorUrl = new URL(cursorLinks[0][0])
+  assert.equal(cursorUrl.searchParams.get('name'), 'aurora')
+  const cursorConfigRaw = cursorUrl.searchParams.get('config')
+  assert.ok(cursorConfigRaw, 'Cursor install link is missing config parameter')
+  const cursorConfig = JSON.parse(Buffer.from(cursorConfigRaw, 'base64').toString('utf8'))
+  assert.equal(cursorConfig.command, 'npx')
+  assert.deepEqual(cursorConfig.args, ['-y', expectedSpec])
+  assert.equal(cursorConfig.env?.AURORA_API_URL, 'https://api.aurora.ink')
+  assert.equal(cursorConfig.env?.AURORA_API_TOKEN, 'REDACTED')
+
+  for (const [label, pattern, prefix] of [
+    ['VS Code', /https:\/\/vscode\.dev\/redirect\?url=[^\s)]+/g, 'vscode:mcp/install?'],
+    ['VS Code Insiders', /https:\/\/insiders\.vscode\.dev\/redirect\?url=[^\s)]+/g, 'vscode-insiders:mcp/install?'],
+  ]) {
+    const matches = [...setup.matchAll(pattern)]
+    assert.equal(matches.length, 1, `docs/setup.md must include one ${label} one-click install link`)
+    const outerUrl = new URL(matches[0][0])
+    const inner = outerUrl.searchParams.get('url') ?? ''
+    assert.ok(inner.startsWith(prefix), `${label} install link must target ${prefix}`)
+    const config = JSON.parse(decodeURIComponent(inner.slice(prefix.length)))
+    assert.equal(config.name, 'aurora')
+    assert.equal(config.command, 'npx')
+    assert.deepEqual(config.args, ['-y', expectedSpec])
+    assert.equal(config.env?.AURORA_API_URL, 'https://api.aurora.ink')
+    assert.equal(config.env?.AURORA_API_TOKEN, '${input:aurora_api_token}')
+    assert.ok(
+      Array.isArray(config.inputs)
+      && config.inputs.some((item) => item.id === 'aurora_api_token' && item.password === true),
+      `${label} install link must prompt for aurora_api_token as a password input`,
+    )
+  }
+})
+
+test('setup guide and README document Cursor, VS Code, and the latest .mcpb release download (#59)', async () => {
+  const [pkg, readme, setup] = await Promise.all([
+    readFile(new URL('../package.json', import.meta.url), 'utf8').then((raw) => JSON.parse(raw)),
+    readFile(new URL('../README.md', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/setup.md', import.meta.url), 'utf8'),
+  ])
+  const expectedSpec = `@ogard-labs/aurora-mcp@${pkg.version}`
+
+  assert.ok(readme.includes('https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb'))
+  assert.ok(readme.includes('https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb.sha256'))
+  assert.ok(readme.includes('Cursor'))
+  assert.ok(readme.includes('VS Code'))
+  assert.ok(setup.includes('https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb'))
+
+  const extractSection = (doc, heading) => {
+    const start = doc.indexOf(heading)
+    assert.ok(start !== -1, `docs/setup.md is missing ${heading}`)
+    const rest = doc.slice(start + heading.length)
+    const next = rest.search(/\n##[#]? /)
+    return next === -1 ? rest : rest.slice(0, next)
+  }
+
+  const cursorSection = extractSection(setup, '### Cursor')
+  const cursorJsonMatch = /```json\n([\s\S]*?)```/.exec(cursorSection)
+  assert.ok(cursorJsonMatch?.[1], '### Cursor section must include a JSON config snippet')
+  const cursorJson = JSON.parse(cursorJsonMatch[1])
+  assert.equal(cursorJson.mcpServers?.aurora?.command, 'npx')
+  assert.deepEqual(cursorJson.mcpServers?.aurora?.args, ['-y', expectedSpec])
+  assert.equal(cursorJson.mcpServers?.aurora?.env?.AURORA_API_URL, 'https://api.aurora.ink')
+  assert.equal(cursorJson.mcpServers?.aurora?.env?.AURORA_API_TOKEN, 'REDACTED')
+  assert.ok(cursorSection.includes('AURORA_MCP_TOOLSETS'))
+  assert.ok(cursorSection.includes('AURORA_MCP_READ_ONLY'))
+
+  const vscodeSection = extractSection(setup, '### VS Code')
+  const vscodeJsonMatch = /```json\n([\s\S]*?)```/.exec(vscodeSection)
+  assert.ok(vscodeJsonMatch?.[1], '### VS Code section must include a JSON config snippet')
+  const vscodeJson = JSON.parse(vscodeJsonMatch[1])
+  assert.equal(vscodeJson.servers?.aurora?.command, 'npx')
+  assert.deepEqual(vscodeJson.servers?.aurora?.args, ['-y', expectedSpec])
+  assert.equal(vscodeJson.servers?.aurora?.env?.AURORA_API_URL, 'https://api.aurora.ink')
+  assert.equal(vscodeJson.servers?.aurora?.env?.AURORA_API_TOKEN, '${input:aurora_api_token}')
+  assert.ok(
+    Array.isArray(vscodeJson.inputs)
+    && vscodeJson.inputs.some((item) => item.id === 'aurora_api_token' && item.password === true),
+    '### VS Code JSON snippet must use a password prompt input for AURORA_API_TOKEN',
+  )
+  assert.ok(vscodeSection.includes('AURORA_MCP_TOOLSETS'))
+  assert.ok(vscodeSection.includes('AURORA_MCP_READ_ONLY'))
+})
+
+test('docs cover the toolset table, read-only mode, deprecation marks, and static doc surfaces (#52)', async () => {
+  const [tools, profiles, changelog] = await Promise.all([
+    readFile(new URL('../docs/tools.md', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/agent-profiles.md', import.meta.url), 'utf8'),
+    readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8'),
+  ])
+
+  for (const text of [
+    '## Toolsets and read-only mode',
+    'AURORA_MCP_TOOLSETS',
+    'AURORA_MCP_READ_ONLY',
+    'aurora://guides/tool-coverage',
+    'aurora://guides/workflow-recipes',
+    'aurora://guides/custom-database-recipes',
+    'mcp_tool_coverage',
+    'mcp_workflow_recipes',
+    'custom_database_recipes',
+  ]) {
+    assert.ok(tools.includes(text), `docs/tools.md is missing: ${text}`)
+  }
+
+  for (const toolset of [
+    'core', 'tasks', 'planning', 'knowledge', 'projects',
+    'databases', 'templates', 'obsidian', 'artifacts', 'meta',
+  ]) {
+    assert.match(tools, new RegExp(`^\\|\\s*\`${toolset}\`\\s*\\|`, 'm'), `docs/tools.md toolset table is missing ${toolset}`)
+  }
+
+  const toolRefStart = tools.indexOf('## Tool reference')
+  assert.ok(toolRefStart !== -1, 'docs/tools.md is missing ## Tool reference')
+  const toolRef = tools.slice(toolRefStart)
+  const searchRow = toolRef.split('\n').find((line) => /^\|\s*`search`\s*\|/.test(line))
+  const renameRow = toolRef.split('\n').find((line) => /^\|\s*`update_object_title`\s*\|/.test(line))
+  assert.ok(searchRow && /Deprecated/i.test(searchRow), 'docs/tools.md must mark search deprecated')
+  assert.ok(renameRow && /Deprecated/i.test(renameRow), 'docs/tools.md must mark update_object_title deprecated')
+
+  for (const text of [
+    '## Server-enforced profile presets',
+    'AURORA_MCP_TOOLSETS',
+    'AURORA_MCP_READ_ONLY',
+    'core,projects,knowledge',
+    'core,projects,knowledge,tasks',
+    'aurora://guides/tool-coverage',
+  ]) {
+    assert.ok(profiles.includes(text), `docs/agent-profiles.md is missing: ${text}`)
+  }
+
+  const unreleased = changelog.slice(0, changelog.indexOf('## [0.4.0]'))
+  assert.match(unreleased, /### Deprecated/)
+  assert.match(unreleased, /`search`/)
+  assert.match(unreleased, /`update_object_title`/)
 })

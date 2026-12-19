@@ -183,11 +183,15 @@ test('prompt catalog and dispatcher expose all guided workflows', () => {
   assert.deepEqual(getAuroraPromptDefinitions().map((prompt) => prompt.name), [
     'resume_project', 'custom_database_design', 'template_instantiation', 'obsidian_import',
     'create-visual-artifact', 'create-interactive-tool', 'create-visual-deck',
+    'mcp_tool_coverage', 'mcp_workflow_recipes', 'custom_database_recipes',
   ])
   assert.equal(getAuroraPrompt('custom_database_design', { workspace_id: 'workspace-1' }).messages.length, 1)
   assert.equal(getAuroraPrompt('create-visual-artifact', { workspace_id: 'workspace-1', topic: 'Launch KPI card' }).messages.length, 1)
   assert.equal(getAuroraPrompt('create-interactive-tool', { workspace_id: 'workspace-1', goal: 'Pricing calculator' }).messages.length, 1)
   assert.equal(getAuroraPrompt('create-visual-deck', { workspace_id: 'workspace-1', topic: 'Q3 roadmap' }).messages.length, 1)
+  assert.equal(getAuroraPrompt('mcp_tool_coverage', {}).messages.length, 1)
+  assert.equal(getAuroraPrompt('mcp_workflow_recipes', {}).messages.length, 1)
+  assert.equal(getAuroraPrompt('custom_database_recipes', {}).messages.length, 1)
   assert.throws(() => getAuroraPrompt('missing', {}), /Unknown Aurora prompt/)
 })
 
@@ -266,7 +270,12 @@ test('visual prompt and artifacts guide completions suggest theme_mode, theme, a
 })
 
 test('artifacts guide resources serve the visual craft guide and enrich with live workspace capabilities', async () => {
-  assert.deepEqual(getAuroraResources().map((resource) => resource.uri), ['aurora://guides/artifacts'])
+  assert.deepEqual(getAuroraResources().map((resource) => resource.uri), [
+    'aurora://guides/artifacts',
+    'aurora://guides/tool-coverage',
+    'aurora://guides/workflow-recipes',
+    'aurora://guides/custom-database-recipes',
+  ])
   assert.ok(getAuroraResourceTemplates().some((template) => template.uriTemplate === 'aurora://workspaces/{workspaceId}/guides/artifacts'))
 
   await withApi((request, response) => {
@@ -504,4 +513,77 @@ test('project context resource accepts encoded IDs and rejects ambiguous or malf
   ]) {
     await assert.rejects(() => readAuroraResource(uri, context), /Invalid Aurora resource URI/)
   }
+})
+
+test('static documentation resources and prompts serve coverage, workflow recipes, and custom-database recipes without network calls', async () => {
+  await withApi((_request, response) => {
+    response.statusCode = 500
+    response.end()
+  }, async (requests) => {
+    const coverage = await readAuroraResource('aurora://guides/tool-coverage', context)
+    assert.equal(coverage.contents[0]?.mimeType, 'application/json')
+    const coverageContent = coverage.contents[0]
+    assert.ok(coverageContent && 'text' in coverageContent)
+    const parsedCoverage = JSON.parse(coverageContent.text) as { areas: Array<{ id: string }> }
+    assert.ok(parsedCoverage.areas.some((area) => area.id === 'knowledge'))
+    assert.ok(parsedCoverage.areas.some((area) => area.id === 'tasks'))
+
+    const recipes = await readAuroraResource('aurora://guides/workflow-recipes', context)
+    assert.equal(recipes.contents[0]?.mimeType, 'application/json')
+    const recipesContent = recipes.contents[0]
+    assert.ok(recipesContent && 'text' in recipesContent)
+    const parsedRecipes = JSON.parse(recipesContent.text) as { recipes: Array<{ id: string }> }
+    assert.ok(parsedRecipes.recipes.some((recipe) => recipe.id === 'weekly_summary'))
+
+    const dbRecipes = await readAuroraResource('aurora://guides/custom-database-recipes', context)
+    assert.equal(dbRecipes.contents[0]?.mimeType, 'application/json')
+    const dbRecipesContent = dbRecipes.contents[0]
+    assert.ok(dbRecipesContent && 'text' in dbRecipesContent)
+    const parsedDbRecipes = JSON.parse(dbRecipesContent.text) as { recipes: Array<{ id: string }> }
+    assert.deepEqual(
+      parsedDbRecipes.recipes.map((recipe) => recipe.id),
+      ['contacts', 'interests', 'equipment', 'subscriptions', 'expenses'],
+    )
+
+    assert.deepEqual(requests, [])
+  })
+
+  const coveragePrompt = getAuroraPrompt('mcp_tool_coverage', {})
+  const coverageText = coveragePrompt.messages[0]?.content.type === 'text' ? coveragePrompt.messages[0].content.text : ''
+  assert.match(coverageText, /aurora:\/\/guides\/tool-coverage/)
+  assert.match(coverageText, /"knowledge"/)
+
+  const oneWorkflow = getAuroraPrompt('mcp_workflow_recipes', { recipe_id: 'task_triage' })
+  const workflowText = oneWorkflow.messages[0]?.content.type === 'text' ? oneWorkflow.messages[0].content.text : ''
+  assert.match(workflowText, /task_triage/)
+  assert.doesNotMatch(workflowText, /"obsidian_import"/)
+
+  const oneDbRecipe = getAuroraPrompt('custom_database_recipes', { recipe_id: 'expenses' })
+  const dbRecipeText = oneDbRecipe.messages[0]?.content.type === 'text' ? oneDbRecipe.messages[0].content.text : ''
+  assert.match(dbRecipeText, /"expenses"/)
+  assert.doesNotMatch(dbRecipeText, /"contacts"/)
+
+  assert.throws(() => getAuroraPrompt('mcp_workflow_recipes', { recipe_id: 'unknown' }), /Unknown workflow recipe/)
+  assert.throws(() => getAuroraPrompt('custom_database_recipes', { recipe_id: 'unknown' }), /Unknown custom database recipe/)
+  assert.throws(() => getAuroraPrompt('mcp_workflow_recipes', { recipe_id: '   ' }), /non-empty string/)
+
+  const workflowCompletions = await completeAuroraArgument({
+    ref: { type: 'ref/prompt', name: 'mcp_workflow_recipes' },
+    argument: { name: 'recipe_id', value: 'week' },
+  }, context)
+  assert.deepEqual(workflowCompletions.completion, { values: ['weekly_summary'], total: 1, hasMore: false })
+
+  const dbCompletions = await completeAuroraArgument({
+    ref: { type: 'ref/prompt', name: 'custom_database_recipes' },
+    argument: { name: 'recipe_id', value: 'sub' },
+  }, context)
+  assert.deepEqual(dbCompletions.completion, { values: ['subscriptions'], total: 1, hasMore: false })
+
+  await assert.rejects(
+    () => completeAuroraArgument({
+      ref: { type: 'ref/prompt', name: 'mcp_tool_coverage' },
+      argument: { name: 'workspace_id', value: '' },
+    }, context),
+    /Unsupported Aurora prompt completion argument/,
+  )
 })

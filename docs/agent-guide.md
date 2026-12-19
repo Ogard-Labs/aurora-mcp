@@ -14,9 +14,15 @@ template, Obsidian, and initialization-instruction support.
    workspace operation. Use the exact `workspace_id`, or an unambiguous
    `workspace_alias`, on every later data call. A legacy `aur_mcp_` credential
    is already pinned to `AURORA_WORKSPACE_ID`.
-2. Call `get_mcp_tool_coverage` when the requested capability is uncertain and
-   `get_mcp_workflow_recipes` when selecting a supported workflow. Do not infer
-   a tool or behavior that the server does not advertise.
+2. Call `get_mcp_tool_coverage` (or read `aurora://guides/tool-coverage` / use
+   the `mcp_tool_coverage` prompt) when the requested capability is uncertain
+   and `get_mcp_workflow_recipes` (or read `aurora://guides/workflow-recipes` /
+   use the `mcp_workflow_recipes` prompt) when selecting a supported workflow.
+   Starter custom-database schemas are also available at
+   `aurora://guides/custom-database-recipes` and via the
+   `custom_database_recipes` prompt even when `meta` is omitted from
+   `AURORA_MCP_TOOLSETS`. Do not infer a tool or behavior that the server does
+   not advertise.
 3. Prefer read tools first. Show the user the relevant current state and the
    exact proposed change before any write.
 4. Scopes are independent. A write scope does not include its read counterpart,
@@ -32,7 +38,9 @@ template, Obsidian, and initialization-instruction support.
 | --- | --- | --- | --- |
 | Discover access or capabilities | `list_workspaces`, `get_mcp_tool_coverage` | `get_mcp_workflow_recipes` | None |
 | Resume a project | `resume_project` prompt or `get_project_context` | `list_project_changes`, project-context resource | Read-only workflow |
-| Research workspace knowledge | `wiki_search` | `wiki_get_page`, `wiki_related`, `wiki_recent` | None |
+| Research workspace knowledge | `wiki_search`, `wiki_health` | `wiki_get_page`, `wiki_related`, `wiki_recent`, `list_backlinks`, `list_comments` | None (`wiki_reindex` needs `write:objects` and confirmation) |
+| Query saved database or collection views | `list_saved_views` | `run_saved_view` (paginated with `next_cursor`) | None |
+| Read large objects safely | `get_object` with `fields`, `section`, `max_chars`, `offset` | Follow `next_offset` only as needed | None |
 | Review work or plan a week | `list_tasks`, `get_task`, `list_task_lists`, `list_week_plan` | `list_task_statuses`, bounded object reads | Propose edits first |
 | Change tasks or objects | The matching read tool | `create_task`, `update_task`, `set_property`, content tools | Apply only the user-approved fields |
 | Design a custom database | `custom_database_design` prompt | recipes, types, templates, plan, apply | Exact approved plan ID and hash |
@@ -57,7 +65,9 @@ limited to 100 values, and resolved only inside an authorized workspace:
   `workspaceId`
 - project selectors: project_id and query values for `resume_project`, plus
   resource `projectId`
-- custom databases: recipe `use_case` IDs and existing `object_type` IDs/names
+- custom databases: recipe `use_case` IDs, `recipe_id` values for
+  `mcp_workflow_recipes` and `custom_database_recipes`, and existing
+  `object_type` IDs/names
 - templates: IDs and titles for the `template_instantiation` prompt
 - visual authoring: `theme_mode` for `create-visual-artifact` and
   `create-interactive-tool`, `theme` for `create-visual-deck`, and

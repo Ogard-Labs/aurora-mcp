@@ -26,13 +26,33 @@ fingerprint, not a recoverable raw value. Keep the token in a local client
 configuration or trusted secret store, restrict access to that file, and do not
 reuse one token across unrelated clients.
 
+For local least-privilege defense in depth, set `AURORA_MCP_TOOLSETS` to limit
+which tool groups are exposed and `AURORA_MCP_READ_ONLY=1` to hide and refuse
+every write tool on both `tools/list` and `tools/call`. Invalid values fail
+startup closed. These local filters narrow the agent surface and complement —
+never replace — AuroraCloud token scopes and role checks.
+
 ## Transport boundary
 
-The package runs locally over stdio. It does not listen on a network port and
-Aurora does not currently offer a hosted HTTP, SSE, WebSocket, or OAuth MCP
-endpoint. The local process speaks MCP 2026-07-28 and still serves 2025-era
+By default, the package runs locally over stdio and does not listen on a
+network port. The local process speaks MCP 2026-07-28 and still serves 2025-era
 stdio clients. `https://api.aurora.ink` is the AuroraCloud REST API used by
 the local process, not an MCP endpoint.
+
+The repository also includes an opt-in stateless Streamable HTTP resource
+server (`aurora-mcp serve --http`, disabled by default with
+`AURORA_MCP_HTTP_ENABLED=false`) for both Aurora-hosted and self-hosted
+deployments. It pairs with AuroraCloud's OAuth 2.1 Authorization Server (also
+disabled by default until rollout and deployment complete), supporting
+pre-registered clients, verified Client ID Metadata Documents (CIMD),
+rate-limited RFC 7591 Dynamic Client Registration, and rotating refresh tokens
+with explicit workspace-owner consent. Remote HTTP mode disables local Obsidian
+vault access, local disk persistence, and server-global tokens, enforces
+`AURORA_MCP_TOOLSETS` / `AURORA_MCP_READ_ONLY` and per-tool scope checks,
+isolates every request with a short-lived exchanged `aur_mcp_client_`
+credential for one grant (plus per-client plan isolation), and redacts all
+Aurora and OAuth token prefixes from diagnostics. See
+[Remote Streamable HTTP](remote-http.md).
 
 Do not expose the stdio process through a network proxy or paste its credential
 into an arbitrary hosted agent service.

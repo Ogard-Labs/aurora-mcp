@@ -5,10 +5,43 @@
  * Legacy credentials verify membership in their configured default workspace.
  * Tool execution resolves a granted or verified workspace before data access.
  */
-import type { AuroraConnectionContext, ContentReadResult, GrantedWorkspace } from './contracts.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { AuroraConnectionContext, Availability, ContentReadResult, GrantedWorkspace } from './contracts.js'
 import { AuroraApiError, ToolConflictError, ToolInputError, ToolNotFoundError } from './errors.js'
-import { auroraRoute, E2EE_MARKER, TASK_LIST_OBJECT_TYPE, TASK_LIST_PROPERTY_KEYS as LIST_KEYS, TASK_PROPERTY_KEYS as KEYS } from './auroraContract.js'
+import {
+  auroraRoute,
+  DAILY_NOTE_COMPAT_OBJECT_TYPES,
+  DAILY_NOTE_ICON,
+  DAILY_NOTE_OBJECT_TYPE,
+  E2EE_MARKER,
+  MCP_WORKSPACE_REQUIRED_CODE,
+  TASK_LIST_OBJECT_TYPE,
+  TASK_LIST_PROPERTY_KEYS as LIST_KEYS,
+  TASK_PROPERTY_KEYS as KEYS,
+} from './auroraContract.js'
+import { appendBlocksToDocument, plainTextToParagraphNodes, selectDailyNoteCandidate } from './dailyNotes.js'
+import { tipTapDocToMarkdown, type ContentFormat } from './markdown.js'
+import { emitDiagnosticLog, recordHttpRequestDiagnostic, sanitizeRequestPath } from './diagnostics.js'
+import {
+  executeWithRetry,
+  isSafeToRetryRequest,
+  parseRetryAfterMs,
+  readMaxRetries,
+  readRequestTimeoutMs,
+} from './retry.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
+import {
+  compareIsoTimestamps,
+  encodePageCursor,
+  maxIsoTimestamp,
+  type PageCursorPayload,
+} from './pagination.js'
+import {
+  normalizeWorkspaceKnowledgeHealth,
+  normalizeWorkspaceKnowledgeReindex,
+  type WorkspaceKnowledgeHealth,
+  type WorkspaceKnowledgeReindexResult,
+} from './wikiHealth.js'
 import type {
   CustomDatabaseTemplateDefault,
   ObjectTypeDef,
@@ -42,6 +75,34 @@ export type AuroraContentRecord = {
   id?: string
   object_id: string
   content_json: Record<string, unknown> | string | null
+}
+
+export type FullContentReadResult = {
+  availability: Availability
+  text: string | null
+  doc: Record<string, unknown> | null
+}
+
+export type AuroraContentLookupEntry = {
+  encrypted: boolean
+  doc: Record<string, unknown> | null
+}
+
+export type AuroraCommentRecord = {
+  id: string
+  object_id: string
+  workspace_id: string
+  block_id: string | null
+  parent_id: string | null
+  user_id: string
+  body: string
+  mention_user_ids: string[]
+  is_deleted: boolean
+  resolved_at: string | null
+  resolved_by: string | null
+  guest_name: string | null
+  created_at: string
+  updated_at: string
 }
 
 export type AuroraPropertyRecord = {
@@ -143,7 +204,73 @@ export type WorkspaceKnowledgeResponse = {
   workspaceId: string
   query: string | null
   limit: number
+  offset?: number
+  total?: number
+  hasMore?: boolean
   items: WorkspaceKnowledgeSource[]
+}
+
+export type WorkspaceKnowledgeSearchOptions = {
+  limit?: number
+  offset?: number
+  updatedBefore?: string | null
+  type?: string
+}
+
+export type WorkspaceKnowledgeSearchPage = {
+  items: WorkspaceKnowledgeSource[]
+  offset: number
+  total: number | null
+  hasMore: boolean
+  rawCount: number
+  serverPaginated: boolean
+}
+
+export type AuroraObjectSearchItem = {
+  id: string
+  title: string | null
+  objectType: string
+  icon: string | null
+  updatedAt: string | null
+  deepLink: string
+}
+
+export type AuroraObjectSearchPage = {
+  workspaceId: string
+  query: string
+  limit: number
+  offset: number
+  total: number
+  hasMore: boolean
+  items: AuroraObjectSearchItem[]
+  rawCount: number
+}
+
+export type AuroraBacklinkItem = {
+  sourceId: string
+  title: string | null
+  objectType: string
+  updatedAt: string | null
+  snippet: string | null
+  encrypted: boolean
+  deepLink: string
+  kind: 'link' | 'relation'
+}
+
+export type AuroraBacklinksResponse = {
+  target: {
+    id: string
+    title: string | null
+    objectType: string
+    updatedAt: string | null
+  }
+  availability: 'available' | 'encrypted' | 'encrypted_locked'
+  limit: number
+  offset: number
+  total: number
+  hasMore: boolean
+  items: AuroraBacklinkItem[]
+  rawCount: number
 }
 
 type AuthRecord = Record<string, unknown> | null
@@ -176,16 +303,34 @@ type BackendCollection = {
   authWithPassword?(email: string, password: string): Promise<{ record: Record<string, unknown>; token: string }>
 }
 
-type BackendClient = {
+export type BackendClient = {
   authStore: BackendAuthStore
   filter(template: string, params: Record<string, unknown>): string
   collection(name: string): BackendCollection
-  request<T = unknown>(path: string, options?: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit }): Promise<T>
+  request<T = unknown>(
+    path: string,
+    options?: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit; retry?: boolean; auth?: boolean },
+  ): Promise<T>
 }
 
-// ── Singleton backend instance ───────────────────────────────────────────────
+export type IsolatedAuroraClientOptions = {
+  apiUrl: string
+  token: string
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+}
+
+type AuroraCloudClientOptions = {
+  rejectRedirects?: boolean
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+  disablePasswordAuth?: boolean
+}
+
+// ── Singleton backend instance & per-request isolation ───────────────────────
 
 let _client: BackendClient | null = null
+const requestClientStorage = new AsyncLocalStorage<{ client: BackendClient | null }>()
 
 export function resetAuroraClientForTests(): void {
   if (process.env['NODE_ENV'] !== 'test') {
@@ -194,7 +339,36 @@ export function resetAuroraClientForTests(): void {
   _client = null
 }
 
+export function createIsolatedAuroraClient(options: IsolatedAuroraClientOptions): BackendClient {
+  const baseUrl = options.apiUrl.trim().replace(/\/+$/, '')
+  if (!baseUrl) throw new Error('AuroraCloud API URL is required')
+  if (!options.token.startsWith('aur_mcp_client_') || options.token.length <= 'aur_mcp_client_'.length) {
+    throw new Error('Isolated remote AuroraCloud client requires an aur_mcp_client_ credential')
+  }
+  const client = createAuroraCloudClient(baseUrl, {
+    rejectRedirects: true,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    disablePasswordAuth: true,
+  })
+  client.authStore.save(options.token, null)
+  return client
+}
+
+export function runWithIsolatedAuroraClient<T>(client: BackendClient, fn: () => T): T {
+  return requestClientStorage.run({ client }, fn)
+}
+
+export function runWithoutAmbientAuroraClient<T>(fn: () => T): T {
+  return requestClientStorage.run({ client: null }, fn)
+}
+
 export function getAuroraClient(): BackendClient {
+  const scoped = requestClientStorage.getStore()
+  if (scoped) {
+    if (!scoped.client) throw new Error('Ambient AuroraCloud client is disabled in isolated remote mode')
+    return scoped.client
+  }
   if (_client) return _client
   _client = createAuroraCloudClient(getAuroraApiUrl())
   return _client
@@ -207,6 +381,7 @@ export function getAuroraClient(): BackendClient {
 export type AuthenticateOptions = {
   token?: string
   workspaceId?: string
+  silent?: boolean
 }
 
 export async function listGrantedWorkspaces(): Promise<GrantedWorkspace[]> {
@@ -226,7 +401,7 @@ export async function authenticate(options: AuthenticateOptions = {}): Promise<A
     client.authStore.save(token, null)
     if (token.startsWith('aur_mcp_client_')) {
       const workspaces = await listGrantedWorkspaces()
-      process.stderr.write('Aurora MCP authenticated.\n')
+      if (!options.silent) process.stderr.write('Aurora MCP authenticated.\n')
       return { kind: 'client', workspaces }
     }
     if (!workspaceId) throw new Error('AURORA_WORKSPACE_ID environment variable is required for legacy credentials')
@@ -257,7 +432,7 @@ export async function authenticate(options: AuthenticateOptions = {}): Promise<A
   if (!members.items.length) {
     throw new Error('Authenticated user is not a member of the configured workspace')
   }
-  process.stderr.write('Aurora MCP authenticated.\n')
+  if (!options.silent) process.stderr.write('Aurora MCP authenticated.\n')
   return { kind: 'legacy_workspace', defaultWorkspaceId: workspaceId, workspaces: [] }
 }
 
@@ -366,6 +541,181 @@ export async function listVisibleObjects(
   return output.slice(0, limit)
 }
 
+export type VisibleObjectsPageResult = {
+  items: AuroraObjectRecord[]
+  nextCursor: string | null
+  remaining: number | undefined
+  snapshotUpdatedAt: string | null
+}
+
+/**
+ * Cursor-paginated listing of visible objects sorted `-updated_at` (#53).
+ *
+ * Keeps `perPage: 50` so runs of hidden system objects never starve a page,
+ * anchors `snapshotUpdatedAt` on page 1, and tracks boundary IDs so inserts
+ * above the snapshot or deletions across page boundaries do not skip or
+ * duplicate rows.
+ */
+export async function listVisibleObjectsPage(
+  workspaceId: string,
+  type: string | undefined,
+  limit: number,
+  options: {
+    excludeTemplates?: boolean
+    maxPages?: number
+    cursor?: PageCursorPayload | null
+    fingerprint: string
+    sort: string
+  },
+): Promise<VisibleObjectsPageResult> {
+  if (type && isHiddenSystemObjectType(type)) {
+    throw new ToolInputError(`${type} objects are internal to Aurora and cannot be listed`)
+  }
+  const maxPages = options.maxPages ?? 20
+  const cursor = options.cursor ?? null
+  const pageCache = new Map<number, CollectionPage<AuroraObjectRecord>>()
+  let requestsMade = 0
+
+  const fetchBackendPage = async (page: number): Promise<CollectionPage<AuroraObjectRecord>> => {
+    const cached = pageCache.get(page)
+    if (cached) return cached
+    requestsMade += 1
+    const fetched = await listObjectsPage(workspaceId, type, page, 50, {
+      excludeTemplates: options.excludeTemplates,
+    })
+    pageCache.set(page, fetched)
+    return fetched
+  }
+
+  const filterVisible = (items: readonly AuroraObjectRecord[]): AuroraObjectRecord[] =>
+    options.excludeTemplates ? items.filter((item) => !item.is_template) : [...items]
+
+  let startPage = cursor?.lu ? Math.max(1, Math.floor(cursor.o / 50) + 1) : 1
+  const boundarySeen = new Set(cursor?.seen ?? [])
+
+  // Step back if earlier deletions shifted items across a backend page boundary.
+  if (cursor && cursor.lu && startPage > 1) {
+    while (startPage > 1 && requestsMade < maxPages) {
+      const probe = await fetchBackendPage(startPage)
+      const visible = filterVisible(probe.items)
+      const first = visible[0]
+      const cmp = first ? compareIsoTimestamps(first.updated_at, cursor.lu) : -1
+      const overshot = !first || cmp < 0 || (cmp === 0 && !boundarySeen.has(first.id))
+      if (!overshot) break
+      startPage -= 1
+    }
+  }
+
+  const collected: AuroraObjectRecord[] = []
+  const emittedIds = new Set<string>()
+  let skippedVisible = 0
+  let totalPages = 1
+  let totalItems = 0
+  let lastPage = startPage
+  let hiddenDroppedOnStart = 0
+
+  for (let page = startPage; collected.length < limit + 1; page += 1) {
+    if (!pageCache.has(page) && requestsMade >= maxPages) break
+    const result = await fetchBackendPage(page)
+    lastPage = page
+    totalPages = result.totalPages || 1
+    totalItems = result.totalItems || result.items.length
+    const visible = filterVisible(result.items)
+    if (page < totalPages) {
+      hiddenDroppedOnStart += Math.max(0, (result.perPage || 50) - result.items.length)
+    }
+
+    for (const item of visible) {
+      if (emittedIds.has(item.id)) continue
+      if (cursor) {
+        if (cursor.u !== null && compareIsoTimestamps(item.updated_at, cursor.u) > 0) {
+          continue
+        }
+        if (cursor.lu) {
+          const cmp = compareIsoTimestamps(item.updated_at, cursor.lu)
+          if (cmp > 0) continue
+          if (cmp === 0 && boundarySeen.has(item.id)) continue
+        } else if (skippedVisible < cursor.o) {
+          skippedVisible += 1
+          continue
+        }
+      }
+      emittedIds.add(item.id)
+      collected.push(item)
+    }
+
+    if (!result.totalPages || page >= result.totalPages) break
+  }
+
+  const items = collected.slice(0, limit)
+  const snapshotUpdatedAt = cursor ? cursor.u : maxIsoTimestamp(items.map((item) => item.updated_at))
+  const hasMore = collected.length > limit
+
+  let remaining: number | undefined
+  if (hasMore) {
+    if (lastPage >= totalPages) {
+      remaining = collected.length - items.length
+    } else if (totalItems > 0) {
+      const approx = totalItems - ((cursor?.o ?? 0) + items.length) - (startPage === 1 ? hiddenDroppedOnStart : 0)
+      remaining = Math.max(collected.length - items.length, approx)
+    } else {
+      remaining = collected.length - items.length
+    }
+  }
+
+  let nextCursor: string | null = null
+  if (hasMore && items.length > 0) {
+    const last = items[items.length - 1]!
+    const lu = last.updated_at || null
+    const sameAsPrevBoundary = Boolean(lu && cursor?.lu && compareIsoTimestamps(lu, cursor.lu) === 0)
+    const idsAtLu = [
+      ...(sameAsPrevBoundary ? (cursor?.seen ?? []) : []),
+      ...items.filter((item) => lu !== null && compareIsoTimestamps(item.updated_at, lu) === 0).map((item) => item.id),
+    ]
+    const dedupSeen = [...new Set(idsAtLu)]
+    nextCursor = encodePageCursor({
+      q: options.fingerprint,
+      p: (cursor?.p ?? 1) + 1,
+      o: (cursor?.o ?? 0) + items.length,
+      s: options.sort,
+      u: snapshotUpdatedAt,
+      ...(lu && dedupSeen.length <= 200 ? { lu, seen: dedupSeen } : {}),
+    })
+  }
+
+  return { items, nextCursor, remaining, snapshotUpdatedAt }
+}
+
+/**
+ * Fetch a specific set of visible non-deleted objects in the workspace by ID
+ * (batched in groups of 50), skipping hidden system types and foreign rows.
+ */
+export async function listObjectsByIds(
+  objectIds: readonly string[],
+  workspaceId: string,
+): Promise<AuroraObjectRecord[]> {
+  const uniqueIds = [...new Set(objectIds.map((id) => id.trim()).filter(Boolean))]
+  if (!uniqueIds.length) return []
+  const client = getAuroraClient()
+  const found = new Map<string, AuroraObjectRecord>()
+
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const batch = uniqueIds.slice(i, i + 50)
+    const clauses = batch.map((_, idx) => `id = {:id${idx}}`)
+    const params: Record<string, string> = { wid: workspaceId }
+    batch.forEach((id, idx) => { params[`id${idx}`] = id })
+    const filter = client.filter(`(${clauses.join(' || ')}) && workspace_id = {:wid} && is_deleted = false`, params)
+    const page = await client.collection('objects').listPage({ filter, page: 1, perPage: 50 })
+    for (const raw of page.items) {
+      const mapped = mapObject(raw)
+      if (mapped.workspace_id !== workspaceId || mapped.is_deleted || isHiddenSystemObjectType(mapped.type)) continue
+      found.set(mapped.id, mapped)
+    }
+  }
+
+  return uniqueIds.map((id) => found.get(id)).filter((item): item is AuroraObjectRecord => item !== undefined)
+}
+
 export async function searchObjectsPage(
   workspaceId: string,
   query: string,
@@ -392,7 +742,7 @@ export async function getObject(
   } catch (error) {
     if (
       error instanceof AuroraApiError
-      && (error.status === 404 || (error.status === 400 && error.code === 'mcp_workspace_required'))
+      && (error.status === 404 || (error.status === 400 && error.code === MCP_WORKSPACE_REQUIRED_CODE))
     ) return null
     throw error
   }
@@ -437,6 +787,45 @@ export async function createAuroraObjectStable(
   return createObject(workspaceId, input.type, input.title, {
     id: input.id, icon: input.icon, parentId: input.parentId, isTemplate: input.isTemplate,
   })
+}
+
+const DAILY_NOTE_LOOKUP_PAGE_LIMIT = 5
+
+/**
+ * Find an existing daily note for `dateKey` (`YYYY-MM-DD`) using Aurora's exact
+ * identity rule: non-deleted, non-template `daily` or `note` object in
+ * `workspaceId` with `title === dateKey`, preferring `daily` over `note`.
+ */
+export async function findDailyNote(
+  workspaceId: string,
+  dateKey: string,
+): Promise<AuroraObjectRecord | null> {
+  const client = getAuroraClient()
+  const filter = client.filter(
+    'workspace_id = {:wid} && title = {:title} && is_deleted = false && is_template = false && (type = {:daily} || type = {:note})',
+    {
+      wid: workspaceId,
+      title: dateKey,
+      daily: DAILY_NOTE_COMPAT_OBJECT_TYPES[0],
+      note: DAILY_NOTE_COMPAT_OBJECT_TYPES[1],
+    },
+  )
+  const candidates: AuroraObjectRecord[] = []
+  for (let page = 1; page <= DAILY_NOTE_LOOKUP_PAGE_LIMIT; page += 1) {
+    const result = await client.collection('objects').listPage({ filter, sort: 'created_at', page, perPage: 50 })
+    const mapped = result.items.map(mapObject)
+    if (mapped.some((record) => record.workspace_id !== workspaceId)) {
+      throw new Error('Daily note lookup returned a foreign workspace record')
+    }
+    candidates.push(...mapped)
+    if (!result.totalPages || page >= result.totalPages) break
+  }
+  return selectDailyNoteCandidate(candidates, workspaceId, dateKey)
+}
+
+/** Create a new daily note matching Aurora's `getDailyNote` shape (`type: 'daily'`, `icon: '📅'`). */
+export async function createDailyNote(workspaceId: string, dateKey: string): Promise<AuroraObjectRecord> {
+  return createObject(workspaceId, DAILY_NOTE_OBJECT_TYPE, dateKey, { icon: DAILY_NOTE_ICON })
 }
 
 // ── Custom object types and templates ───────────────────────────────────────
@@ -885,7 +1274,11 @@ function isE2eeEncryptedPayload(json: unknown): boolean {
  *   - `permission_denied` — the token lacks `read:content` scope
  *   - `available` — content was read successfully
  */
-export async function getContent(objectId: string, workspaceId: string): Promise<ContentReadResult> {
+export async function getContent(
+  objectId: string,
+  workspaceId: string,
+  options: { format?: ContentFormat } = {},
+): Promise<ContentReadResult> {
   try {
     // Verify object belongs to workspace
     const obj = await getObject(objectId, workspaceId)
@@ -902,9 +1295,20 @@ export async function getContent(objectId: string, workspaceId: string): Promise
     const json = r['content_json']
     if (!json) return { availability: 'empty', text: null }
     if (isE2eeEncryptedPayload(json)) {
+      emitDiagnosticLog({
+        level: 'warning',
+        logger: 'aurora-mcp.e2ee',
+        event: 'encrypted_content_skipped',
+        message: 'Skipped end-to-end encrypted object content.',
+        details: { area: 'content' },
+      })
       return { availability: 'encrypted_locked', text: null }
     }
-    const text = extractTextFromDoc(typeof json === 'string' ? JSON.parse(json) : json)
+    const parsed = (typeof json === 'string' ? JSON.parse(json) : json) as Record<string, unknown>
+    const format = options.format ?? 'text'
+    const text = format === 'markdown' && parsed['type'] === 'doc'
+      ? tipTapDocToMarkdown(parsed)
+      : extractTextFromDoc(parsed)
     return text.trim()
       ? { availability: 'available', text }
       : { availability: 'empty', text: null }
@@ -919,9 +1323,176 @@ export async function getContent(objectId: string, workspaceId: string): Promise
   }
 }
 
+/**
+ * Read an object's full readable content and parsed document without the legacy
+ * 3,000-character truncation so `get_object` can enforce explicit `max_chars`,
+ * `offset`, and `section` slicing (#53).
+ */
+export async function getFullContent(
+  objectId: string,
+  workspaceId: string,
+  options: { format?: ContentFormat } = {},
+): Promise<FullContentReadResult> {
+  try {
+    const obj = await getObject(objectId, workspaceId)
+    if (!obj) return { availability: 'not_found', text: null, doc: null }
+
+    const client = getAuroraClient()
+    const records = await client.collection('content').listPage({
+      filter: client.filter('object_id = {:id} && workspace_id = {:wid}', { id: objectId, wid: workspaceId }),
+      page: 1,
+      perPage: 1,
+    })
+    const r = records.items[0]
+    if (!r) return { availability: 'empty', text: null, doc: null }
+    const json = r['content_json']
+    if (!json) return { availability: 'empty', text: null, doc: null }
+    if (isE2eeEncryptedPayload(json)) {
+      emitDiagnosticLog({
+        level: 'warning',
+        logger: 'aurora-mcp.e2ee',
+        event: 'encrypted_content_skipped',
+        message: 'Skipped end-to-end encrypted object content.',
+        details: { area: 'content' },
+      })
+      return { availability: 'encrypted_locked', text: null, doc: null }
+    }
+    const parsed = (typeof json === 'string' ? JSON.parse(json) : json) as Record<string, unknown>
+    const format = options.format ?? 'text'
+    const text = format === 'markdown' && parsed['type'] === 'doc'
+      ? tipTapDocToMarkdown(parsed)
+      : extractTextFromDoc(parsed, false)
+    return text.trim()
+      ? { availability: 'available', text, doc: parsed }
+      : { availability: 'empty', text: null, doc: parsed }
+  } catch (error) {
+    if (error instanceof AuroraApiError && error.status === 403) {
+      return { availability: 'permission_denied', text: null, doc: null }
+    }
+    if (error instanceof AuroraApiError && error.status === 404) {
+      return { availability: 'not_found', text: null, doc: null }
+    }
+    throw error
+  }
+}
+
+/**
+ * Batch-read stored content rows for up to N objects in one workspace (groups
+ * of 50). Encrypted envelopes are flagged (`encrypted: true`, `doc: null`) and
+ * never parsed or returned.
+ */
+export async function listContentRecords(
+  objectIds: readonly string[],
+  workspaceId: string,
+): Promise<Map<string, AuroraContentLookupEntry>> {
+  const uniqueIds = [...new Set(objectIds.map((id) => id.trim()).filter(Boolean))]
+  const result = new Map<string, AuroraContentLookupEntry>()
+  if (!uniqueIds.length) return result
+  const client = getAuroraClient()
+
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const batch = uniqueIds.slice(i, i + 50)
+    const clauses = batch.map((_, idx) => `object_id = {:id${idx}}`)
+    const params: Record<string, string> = { wid: workspaceId }
+    batch.forEach((id, idx) => { params[`id${idx}`] = id })
+    const filter = client.filter(`(${clauses.join(' || ')}) && workspace_id = {:wid}`, params)
+    const page = await client.collection('content').listPage({ filter, page: 1, perPage: 50 })
+    for (const row of page.items) {
+      const objectId = typeof row['object_id'] === 'string' ? row['object_id'] : ''
+      if (!objectId) continue
+      const rowWorkspace = typeof row['workspace_id'] === 'string' ? row['workspace_id'] : null
+      if (rowWorkspace && rowWorkspace !== workspaceId) continue
+      const raw = row['content_json']
+      if (!raw) {
+        result.set(objectId, { encrypted: false, doc: null })
+        continue
+      }
+      if (isE2eeEncryptedPayload(raw)) {
+        result.set(objectId, { encrypted: true, doc: null })
+        continue
+      }
+      try {
+        const parsed = typeof raw === 'string' ? (JSON.parse(raw) as unknown) : raw
+        const doc = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null
+        result.set(objectId, { encrypted: false, doc })
+      } catch {
+        result.set(objectId, { encrypted: false, doc: null })
+      }
+    }
+  }
+  return result
+}
+
+/**
+ * List non-deleted comments on one object in the granted workspace (#61).
+ * Carries `workspace_id` in the filter so AuroraCloud pins MCP client grants.
+ */
+export async function listCommentsForObject(
+  objectId: string,
+  workspaceId: string,
+  options: { maxPages?: number } = {},
+): Promise<{ items: AuroraCommentRecord[]; truncatedByCap: boolean }> {
+  const maxPages = options.maxPages ?? 20
+  const client = getAuroraClient()
+  const filter = client.filter('object_id = {:oid} && is_deleted = false && workspace_id = {:wid}', {
+    oid: objectId,
+    wid: workspaceId,
+  })
+  const items: AuroraCommentRecord[] = []
+  let truncatedByCap = false
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const result = await client.collection('comments').listPage({
+      filter,
+      sort: 'created_at',
+      page,
+      perPage: 50,
+    })
+    for (const raw of result.items) {
+      const recordWorkspace = typeof raw['workspace_id'] === 'string' ? raw['workspace_id'] : workspaceId
+      if (recordWorkspace !== workspaceId) continue
+      const recordObjectId = typeof raw['object_id'] === 'string' ? raw['object_id'] : ''
+      if (recordObjectId !== objectId) continue
+      items.push({
+        id: String(raw['id'] ?? ''),
+        object_id: recordObjectId,
+        workspace_id: recordWorkspace,
+        block_id: typeof raw['block_id'] === 'string' && raw['block_id'] ? raw['block_id'] : null,
+        parent_id: typeof raw['parent_id'] === 'string' && raw['parent_id'] ? raw['parent_id'] : null,
+        user_id: typeof raw['user_id'] === 'string' ? raw['user_id'] : '',
+        body: typeof raw['body'] === 'string' ? raw['body'] : '',
+        mention_user_ids: Array.isArray(raw['mention_user_ids'])
+          ? raw['mention_user_ids'].filter((entry): entry is string => typeof entry === 'string')
+          : [],
+        is_deleted: Boolean(raw['is_deleted']),
+        resolved_at: typeof raw['resolved_at'] === 'string' && raw['resolved_at'] ? raw['resolved_at'] : null,
+        resolved_by: typeof raw['resolved_by'] === 'string' && raw['resolved_by'] ? raw['resolved_by'] : null,
+        guest_name: typeof raw['guest_name'] === 'string' && raw['guest_name'] ? raw['guest_name'] : null,
+        created_at: String(raw['created_at'] ?? raw['created'] ?? ''),
+        updated_at: String(raw['updated_at'] ?? raw['updated'] ?? ''),
+      })
+    }
+    if (!result.totalPages || page >= result.totalPages) break
+    if (page === maxPages) truncatedByCap = true
+  }
+
+  return { items, truncatedByCap }
+}
+
 export async function getContentJson(objectId: string, workspaceId: string): Promise<Record<string, unknown> | null> {
+  return (await readContentSnapshot(objectId, workspaceId)).document
+}
+
+// Keep the payload and its revision together so an append cannot replace a
+// concurrent edit, even if that edit lands between the read and the write.
+async function readContentSnapshot(objectId: string, workspaceId: string): Promise<{
+  document: Record<string, unknown> | null
+  revision: GuardedRow
+}> {
   const obj = await getObject(objectId, workspaceId)
-  if (!obj) return null
+  if (!obj) return { document: null, revision: null }
 
   const client = getAuroraClient()
   const records = await client.collection('content').listPage({
@@ -930,16 +1501,59 @@ export async function getContentJson(objectId: string, workspaceId: string): Pro
     perPage: 1,
   })
   const r = records.items[0]
-  if (!r) return null
+  if (!r) return { document: null, revision: null }
+  const revision = { id: String(r.id), updated_at: String(r['updated_at'] ?? '') }
   const json = r['content_json']
-  if (!json) return null
+  if (!json) return { document: null, revision }
   if (isE2eeEncryptedPayload(json)) {
     throw new ToolInputError('Object content is end-to-end encrypted and cannot be modified by the MCP server')
   }
-  if (typeof json === 'string') {
-    return JSON.parse(json) as Record<string, unknown>
+  const document = typeof json === 'string' ? JSON.parse(json) : json
+  return { document: document as Record<string, unknown>, revision }
+}
+
+export async function searchWorkspaceKnowledgePageServer(
+  workspaceId: string,
+  query: string,
+  options: WorkspaceKnowledgeSearchOptions = {},
+): Promise<WorkspaceKnowledgeSearchPage> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  const trimmedQuery = query.trim()
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 20))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  if (!trimmedWorkspaceId || !trimmedQuery) {
+    return { items: [], offset: clampedOffset, total: 0, hasMore: false, rawCount: 0, serverPaginated: false }
   }
-  return json as Record<string, unknown>
+
+  const queryParts = [
+    `q=${encodeURIComponent(trimmedQuery)}`,
+    `limit=${clampedLimit}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+  if (options.type) queryParts.push(`type=${encodeURIComponent(options.type)}`)
+
+  const payload = await getAuroraClient().request<Partial<WorkspaceKnowledgeResponse>>(
+    `${auroraRoute('knowledgeSearch', { workspaceId: trimmedWorkspaceId })}?${queryParts.join('&')}`,
+    { method: 'GET' },
+  )
+  const rawCount = Array.isArray(payload?.items) ? payload.items.length : 0
+  const normalized = normalizeWorkspaceKnowledgeResponse(payload)
+  const serverPaginated =
+    normalized.hasMore !== undefined
+    || normalized.total !== undefined
+    || normalized.offset !== undefined
+  const offset = normalized.offset ?? clampedOffset
+  const total = normalized.total ?? null
+  const hasMore = normalized.hasMore ?? (total !== null ? offset + rawCount < total : false)
+  return {
+    items: normalized.items,
+    offset,
+    total,
+    hasMore,
+    rawCount,
+    serverPaginated,
+  }
 }
 
 export async function searchWorkspaceKnowledgeServer(
@@ -947,15 +1561,208 @@ export async function searchWorkspaceKnowledgeServer(
   query: string,
   limit = 20,
 ): Promise<WorkspaceKnowledgeSource[]> {
+  const page = await searchWorkspaceKnowledgePageServer(workspaceId, query, { limit })
+  return page.items
+}
+
+export async function searchWorkspaceObjectsServer(
+  workspaceId: string,
+  query: string,
+  options: { limit?: number; offset?: number; type?: string; updatedBefore?: string | null } = {},
+): Promise<AuroraObjectSearchPage> {
   const trimmedWorkspaceId = workspaceId.trim()
   const trimmedQuery = query.trim()
-  if (!trimmedWorkspaceId || !trimmedQuery) return []
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 10))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  if (!trimmedWorkspaceId || !trimmedQuery) {
+    return {
+      workspaceId: trimmedWorkspaceId,
+      query: trimmedQuery,
+      limit: clampedLimit,
+      offset: clampedOffset,
+      total: 0,
+      hasMore: false,
+      items: [],
+      rawCount: 0,
+    }
+  }
 
-  const payload = await getAuroraClient().request<Partial<WorkspaceKnowledgeResponse>>(
-    `${auroraRoute('knowledgeSearch', { workspaceId: trimmedWorkspaceId })}?q=${encodeURIComponent(trimmedQuery)}&limit=${Math.max(1, Math.min(50, limit))}`,
+  const queryParts = [
+    `q=${encodeURIComponent(trimmedQuery)}`,
+    `limit=${clampedLimit}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.type) queryParts.push(`type=${encodeURIComponent(options.type)}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+
+  const payload = await getAuroraClient().request<Record<string, unknown>>(
+    `${auroraRoute('mcpObjectSearch', { workspaceId: encodeURIComponent(trimmedWorkspaceId) })}?${queryParts.join('&')}`,
     { method: 'GET' },
   )
-  return normalizeWorkspaceKnowledgeResponse(payload).items
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload['items'])) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request without its items list.')
+  }
+
+  const rawItems = payload['items'] as unknown[]
+  const parsed: AuroraObjectSearchItem[] = []
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request with an invalid row.')
+    }
+    const row = entry as Record<string, unknown>
+    const id = typeof row['id'] === 'string' ? row['id'].trim() : ''
+    const objectType = typeof row['objectType'] === 'string' && row['objectType'].trim()
+      ? row['objectType'].trim()
+      : ''
+    if (!id || !objectType) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request with a row this server cannot read.')
+    }
+    if (isHiddenSystemObjectType(objectType)) continue
+    const rawTitle = typeof row['title'] === 'string' ? row['title'] : null
+    parsed.push({
+      id,
+      title: rawTitle && !isEncryptedMetadataValue(rawTitle) ? rawTitle : null,
+      objectType,
+      icon: typeof row['icon'] === 'string' && row['icon'] ? row['icon'] : null,
+      updatedAt: typeof row['updatedAt'] === 'string' && row['updatedAt'] ? row['updatedAt'] : null,
+      deepLink: typeof row['deepLink'] === 'string' && row['deepLink'] ? row['deepLink'] : `/object/${id}`,
+    })
+  }
+
+  const offset = typeof payload['offset'] === 'number' && Number.isInteger(payload['offset']) && payload['offset'] >= 0
+    ? payload['offset']
+    : clampedOffset
+  const total = typeof payload['total'] === 'number' && Number.isInteger(payload['total']) && payload['total'] >= 0
+    ? payload['total']
+    : offset + rawItems.length
+  const hasMore = typeof payload['hasMore'] === 'boolean'
+    ? payload['hasMore']
+    : offset + rawItems.length < total
+
+  return {
+    workspaceId: typeof payload['workspaceId'] === 'string' ? payload['workspaceId'] : trimmedWorkspaceId,
+    query: typeof payload['query'] === 'string' ? payload['query'] : trimmedQuery,
+    limit: typeof payload['limit'] === 'number' && Number.isInteger(payload['limit']) ? payload['limit'] : clampedLimit,
+    offset,
+    total,
+    hasMore,
+    items: parsed,
+    rawCount: rawItems.length,
+  }
+}
+
+export async function listObjectBacklinksServer(
+  workspaceId: string,
+  objectId: string,
+  options: { limit?: number; offset?: number; updatedBefore?: string | null; maxSnippetChars?: number } = {},
+): Promise<AuroraBacklinksResponse> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  const trimmedObjectId = objectId.trim()
+  if (!trimmedWorkspaceId || !trimmedObjectId) {
+    throw new ToolInputError('workspace_id and object id are required')
+  }
+
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 20))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  const clampedSnippetChars = Math.max(40, Math.min(500, options.maxSnippetChars ?? 120))
+  const queryParts = [
+    `limit=${clampedLimit}`,
+    `maxSnippetChars=${clampedSnippetChars}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+
+  const payload = await getAuroraClient().request<Record<string, unknown>>(
+    `${auroraRoute('mcpObjectBacklinks', {
+      workspaceId: encodeURIComponent(trimmedWorkspaceId),
+      objectId: encodeURIComponent(trimmedObjectId),
+    })}?${queryParts.join('&')}`,
+    { method: 'GET' },
+  )
+  if (
+    !payload
+    || typeof payload !== 'object'
+    || !payload['target']
+    || typeof payload['target'] !== 'object'
+    || Array.isArray(payload['target'])
+    || !Array.isArray(payload['items'])
+  ) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with a shape this server cannot read.')
+  }
+
+  const rawTarget = payload['target'] as Record<string, unknown>
+  const targetId = typeof rawTarget['id'] === 'string' ? rawTarget['id'].trim() : ''
+  const targetType = typeof rawTarget['objectType'] === 'string' && rawTarget['objectType'].trim()
+    ? rawTarget['objectType'].trim()
+    : 'page'
+  if (!targetId) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request without a target object id.')
+  }
+  const rawTargetTitle = typeof rawTarget['title'] === 'string' ? rawTarget['title'] : null
+  const target = {
+    id: targetId,
+    title: rawTargetTitle && !isEncryptedMetadataValue(rawTargetTitle) ? rawTargetTitle : null,
+    objectType: targetType,
+    updatedAt: typeof rawTarget['updatedAt'] === 'string' && rawTarget['updatedAt'] ? rawTarget['updatedAt'] : null,
+  }
+
+  const rawAvailability = payload['availability']
+  const availability: AuroraBacklinksResponse['availability'] =
+    rawAvailability === 'encrypted' || rawAvailability === 'encrypted_locked'
+      ? rawAvailability
+      : 'available'
+
+  const rawItems = payload['items'] as unknown[]
+  const items: AuroraBacklinkItem[] = []
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with an invalid item.')
+    }
+    const row = entry as Record<string, unknown>
+    const sourceId = typeof row['sourceId'] === 'string' ? row['sourceId'].trim() : ''
+    const objectType = typeof row['objectType'] === 'string' && row['objectType'].trim()
+      ? row['objectType'].trim()
+      : 'page'
+    if (!sourceId) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with an item missing sourceId.')
+    }
+    if (isHiddenSystemObjectType(objectType)) continue
+    const encrypted = Boolean(row['encrypted'])
+    const rawTitle = typeof row['title'] === 'string' ? row['title'] : null
+    const rawSnippet = typeof row['snippet'] === 'string' ? row['snippet'] : null
+    const snippet = encrypted || !rawSnippet || isEncryptedMetadataValue(rawSnippet) ? null : rawSnippet
+    items.push({
+      sourceId,
+      title: rawTitle && !isEncryptedMetadataValue(rawTitle) ? rawTitle : null,
+      objectType,
+      updatedAt: typeof row['updatedAt'] === 'string' && row['updatedAt'] ? row['updatedAt'] : null,
+      snippet,
+      encrypted,
+      deepLink: typeof row['deepLink'] === 'string' && row['deepLink'] ? row['deepLink'] : `/object/${sourceId}`,
+      kind: row['kind'] === 'relation' ? 'relation' : 'link',
+    })
+  }
+
+  const offset = typeof payload['offset'] === 'number' && Number.isInteger(payload['offset']) && payload['offset'] >= 0
+    ? payload['offset']
+    : clampedOffset
+  const total = typeof payload['total'] === 'number' && Number.isInteger(payload['total']) && payload['total'] >= 0
+    ? payload['total']
+    : offset + rawItems.length
+  const hasMore = typeof payload['hasMore'] === 'boolean'
+    ? payload['hasMore']
+    : offset + rawItems.length < total
+
+  return {
+    target,
+    availability,
+    limit: typeof payload['limit'] === 'number' && Number.isInteger(payload['limit']) ? payload['limit'] : clampedLimit,
+    offset,
+    total,
+    hasMore,
+    items,
+    rawCount: rawItems.length,
+  }
 }
 
 export async function getWorkspaceKnowledgeObjectServer(
@@ -1004,6 +1811,32 @@ export async function listWorkspaceRecentKnowledgeServer(
     { method: 'GET' },
   )
   return normalizeWorkspaceKnowledgeResponse(payload).items
+}
+
+export async function getWorkspaceKnowledgeHealthServer(
+  workspaceId: string,
+): Promise<WorkspaceKnowledgeHealth> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  if (!trimmedWorkspaceId) throw new ToolInputError('workspace_id is required')
+
+  const payload = await getAuroraClient().request<unknown>(
+    auroraRoute('knowledgeHealth', { workspaceId: encodeURIComponent(trimmedWorkspaceId) }),
+    { method: 'GET' },
+  )
+  return normalizeWorkspaceKnowledgeHealth(payload)
+}
+
+export async function reindexWorkspaceKnowledgeServer(
+  workspaceId: string,
+): Promise<WorkspaceKnowledgeReindexResult> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  if (!trimmedWorkspaceId) throw new ToolInputError('workspace_id is required')
+
+  const payload = await getAuroraClient().request<unknown>(
+    auroraRoute('knowledgeReindex', { workspaceId: encodeURIComponent(trimmedWorkspaceId) }),
+    { method: 'POST' },
+  )
+  return normalizeWorkspaceKnowledgeReindex(payload)
 }
 
 export async function setContent(
@@ -1079,17 +1912,18 @@ export async function getObjectE2eeStatus(objectId: string, workspaceId: string)
 }
 
 export async function appendContentText(objectId: string, workspaceId: string, text: string): Promise<void> {
-  const current = await getContentJson(objectId, workspaceId)
-  const currentContent = Array.isArray(current?.['content']) ? current['content'] as Record<string, unknown>[] : []
-  const appended = text.split('\n').map((line) => ({
-    type: 'paragraph',
-    content: line ? [{ type: 'text', text: line }] : [],
-  }))
-  await setContent(objectId, workspaceId, {
-    ...(current ?? { type: 'doc' }),
-    type: 'doc',
-    content: [...currentContent, ...appended],
-  })
+  await appendContentNodes(objectId, workspaceId, plainTextToParagraphNodes(text))
+}
+
+export async function appendContentNodes(
+  objectId: string,
+  workspaceId: string,
+  nodes: readonly Record<string, unknown>[],
+  options: { trimTrailingEmptyParagraph?: boolean } = {},
+): Promise<void> {
+  const { document, revision } = await readContentSnapshot(objectId, workspaceId)
+  const nextDoc = appendBlocksToDocument(document, nodes, options)
+  await setContent(objectId, workspaceId, nextDoc, { expectedContent: revision })
 }
 
 // ── Properties (parameterized queries) ───────────────────────────────────────
@@ -1319,6 +2153,15 @@ export async function readTaskLists(workspaceId: string): Promise<TaskListsSnaps
     }
     lists.push(legacy)
   }
+  if (encryptedCount > 0) {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.e2ee',
+      event: 'encrypted_values_skipped',
+      message: 'Skipped end-to-end encrypted task list metadata.',
+      details: { area: 'task_lists', count: encryptedCount },
+    })
+  }
   return { lists, encryptedCount, encryptedNameIds }
 }
 
@@ -1338,7 +2181,16 @@ async function readLegacyTaskLists(workspaceId: string): Promise<AuroraTaskList[
     }))
   } catch (error) {
     // The legacy table is retired: once AuroraCloud drops it, only objects remain.
-    if (error instanceof AuroraApiError && (error.status === 404 || error.status === 410)) return []
+    if (error instanceof AuroraApiError && (error.status === 404 || error.status === 410)) {
+      emitDiagnosticLog({
+        level: 'warning',
+        logger: 'aurora-mcp.fallback',
+        event: 'legacy_task_lists_unavailable',
+        message: 'Legacy task_lists collection is unavailable; using task_list objects only.',
+        details: { area: 'task_lists', status: error.status },
+      })
+      return []
+    }
     throw error
   }
 }
@@ -1367,7 +2219,25 @@ export async function readWorkspaceTaskStatuses(workspaceId: string): Promise<Wo
   if (record && record['workspace_id'] !== undefined && record['workspace_id'] !== workspaceId) {
     throw new Error('Task status lookup returned a foreign workspace record')
   }
-  return resolveWorkspaceTaskStatuses(typeof record?.['value_text'] === 'string' ? record['value_text'] : null)
+  const resolved = resolveWorkspaceTaskStatuses(typeof record?.['value_text'] === 'string' ? record['value_text'] : null)
+  if (resolved.source === 'encrypted') {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.e2ee',
+      event: 'encrypted_values_skipped',
+      message: 'Task status config is end-to-end encrypted; falling back to built-in statuses.',
+      details: { area: 'task_statuses', source: resolved.source },
+    })
+  } else if (resolved.source !== 'workspace') {
+    emitDiagnosticLog({
+      level: 'warning',
+      logger: 'aurora-mcp.fallback',
+      event: 'task_statuses_fallback',
+      message: 'Falling back to built-in task statuses.',
+      details: { area: 'task_statuses', source: resolved.source },
+    })
+  }
+  return resolved
 }
 
 export async function listTaskStatuses(workspaceId: string): Promise<string[]> {
@@ -1706,7 +2576,7 @@ function mapObject(r: Record<string, unknown>): AuroraObjectRecord {
   }
 }
 
-function extractTextFromDoc(doc: Record<string, unknown>): string {
+function extractTextFromDoc(doc: Record<string, unknown>, preview = true): string {
   if (doc['type'] === 'artifact') {
     const tier = typeof doc['tier'] === 'string' ? doc['tier'] : 'static-design'
     const kind = typeof doc['kind'] === 'string' ? doc['kind'] : 'artifact'
@@ -1717,14 +2587,14 @@ function extractTextFromDoc(doc: Record<string, unknown>): string {
       `Frames (${frames.length}): ${frames.map((frame, index) => `${String(frame['id'] ?? `frame-${index + 1}`)} (${String(frame['title'] ?? `Frame ${index + 1}`)})`).join(', ')}`,
     ]
     if (typeof doc['css'] === 'string' && doc['css'].trim()) {
-      lines.push('', '```css', doc['css'].slice(0, 800), '```')
+      lines.push('', '```css', preview ? doc['css'].slice(0, 800) : doc['css'], '```')
     }
-    for (const frame of frames.slice(0, 2)) {
+    for (const frame of preview ? frames.slice(0, 2) : frames) {
       const html = typeof frame['html'] === 'string' ? frame['html'] : ''
-      lines.push('', `Frame ${String(frame['id'] ?? '')}:`, '```html', html.slice(0, 1200), '```')
+      lines.push('', `Frame ${String(frame['id'] ?? '')}:`, '```html', preview ? html.slice(0, 1200) : html, '```')
     }
     const full = lines.join('\n')
-    return full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
+    return !preview || full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
   }
   if (doc['type'] === 'presentation') {
     const theme = typeof doc['theme'] === 'string' ? doc['theme'] : 'aurora'
@@ -1739,17 +2609,30 @@ function extractTextFromDoc(doc: Record<string, unknown>): string {
       }),
     ]
     const full = lines.join('\n')
-    return full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
+    return !preview || full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
   }
   const parts: string[] = []
-  function walk(node: Record<string, unknown>) {
+  const stack: unknown[] = [doc]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current || typeof current !== 'object') continue
+    if (Array.isArray(current)) {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        stack.push(current[i])
+      }
+      continue
+    }
+    const node = current as Record<string, unknown>
     if (typeof node['text'] === 'string') parts.push(node['text'])
-    const content = node['content'] as Record<string, unknown>[] | undefined
-    if (content) content.forEach(walk)
+    const content = node['content']
+    if (Array.isArray(content)) {
+      for (let i = content.length - 1; i >= 0; i -= 1) {
+        stack.push(content[i])
+      }
+    }
   }
-  walk(doc)
   const full = parts.join(' ')
-  if (full.length <= 3000) return full
+  if (!preview || full.length <= 3000) return full
   // Append a visible truncation marker so callers can tell the content was cut.
   return `${full.slice(0, 3000)}… (truncated)`
 }
@@ -1772,10 +2655,20 @@ function normalizeWorkspaceKnowledgeResponse(
   const items = (normalized as WorkspaceKnowledgeSource[])
     // Hidden system objects are never knowledge, whichever wiki tool asked.
     .filter((item) => !isHiddenSystemObjectType(item.objectType))
+  const offset = typeof payload?.offset === 'number' && Number.isInteger(payload.offset) && payload.offset >= 0
+    ? payload.offset
+    : undefined
+  const total = typeof payload?.total === 'number' && Number.isInteger(payload.total) && payload.total >= 0
+    ? payload.total
+    : undefined
+  const hasMore = typeof payload?.hasMore === 'boolean' ? payload.hasMore : undefined
   return {
     workspaceId: typeof payload?.workspaceId === 'string' ? payload.workspaceId : '',
     query: typeof payload?.query === 'string' ? payload.query : null,
     limit: typeof payload?.limit === 'number' && Number.isFinite(payload.limit) ? payload.limit : items.length,
+    ...(offset !== undefined ? { offset } : {}),
+    ...(total !== undefined ? { total } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
     items,
   }
 }
@@ -1899,15 +2792,6 @@ function getAuroraApiUrl(): string {
   return value.replace(/\/+$/, '')
 }
 
-/** Read the request timeout from env. Default 30s. 0 disables. */
-function readRequestTimeoutMs(): number {
-  const raw = process.env['AURORA_REQUEST_TIMEOUT_MS']?.trim()
-  if (!raw) return 30000
-  const ms = Number(raw)
-  if (!Number.isFinite(ms) || ms < 0) return 30000
-  return Math.ceil(ms)
-}
-
 async function ensureAuthRecord(): Promise<void> {
   const client = getAuroraClient()
   if (client.authStore.record?.['id']) return
@@ -1916,7 +2800,7 @@ async function ensureAuthRecord(): Promise<void> {
   client.authStore.save(client.authStore.token, response.user)
 }
 
-function createAuroraCloudClient(baseUrl: string): BackendClient {
+function createAuroraCloudClient(baseUrl: string, clientOptions: AuroraCloudClientOptions = {}): BackendClient {
   const authStore: BackendAuthStore = {
     token: '',
     record: null,
@@ -1925,6 +2809,7 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
       this.record = record
     },
   }
+  const fetchFn = clientOptions.fetchImpl ?? fetch
 
   const filter = (template: string, params: Record<string, unknown>): string =>
     template.replace(/\{:(\w+)\}/g, (_match, key: string) => {
@@ -1934,45 +2819,153 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
       return `"${String(value ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
     })
 
-  const request = async <T = unknown>(path: string, options: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit } = {}): Promise<T> => {
+  const request = async <T = unknown>(
+    path: string,
+    options: { method?: string; body?: unknown; rawBody?: BodyInit; headers?: HeadersInit; retry?: boolean; auth?: boolean } = {},
+  ): Promise<T> => {
     const headers = new Headers(options.headers)
-    if (authStore.token) headers.set('authorization', `Bearer ${authStore.token}`)
+    if (authStore.token && options.auth !== false) headers.set('authorization', `Bearer ${authStore.token}`)
     if (options.body !== undefined && options.rawBody !== undefined) throw new Error('Request cannot contain JSON and raw bodies together')
     if (options.body !== undefined) headers.set('content-type', 'application/json')
-    const timeoutMs = readRequestTimeoutMs()
-    let response: Response
-    try {
-      response = await fetch(`${baseUrl}${path.startsWith('/') ? path : `/${path}`}`, {
-        method: options.method ?? 'GET',
-        headers,
-        body: options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
-        signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new AuroraApiError(0, 'timeout', `Request timed out after ${timeoutMs}ms`)
-      }
-      throw new AuroraApiError(
-        0,
-        'network_error',
-        error instanceof Error ? error.message : 'Network request failed',
-      )
-    }
-    if (!response.ok) {
-      let message = `${response.status} ${response.statusText}`
-      let code: string | null = null
-      try {
-        const json = await response.json() as { code?: unknown; error?: unknown; message?: unknown }
-        if (typeof json.code === 'string') code = json.code
-        if (typeof json.error === 'string') message = json.error
-        else if (typeof json.message === 'string') message = json.message
-      } catch {
-        // ignore parse failure
-      }
-      throw new AuroraApiError(response.status, code, message, readRetryAfterSeconds(response.headers.get('retry-after')))
-    }
-    if (response.status === 204) return undefined as T
-    return await response.json() as T
+
+    const method = (options.method ?? 'GET').trim().toUpperCase()
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`
+    const safePath = sanitizeRequestPath(normalizedPath)
+    const requestBody = options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body))
+    const timeoutMs = clientOptions.timeoutMs ?? readRequestTimeoutMs()
+    const maxRetries = readMaxRetries()
+    const safeToRetry = isSafeToRetryRequest({ method, headers, rawBody: options.rawBody, retry: options.retry })
+
+    return executeWithRetry<T>(
+      async ({ attemptTimeoutMs }) => {
+        let response: Response
+        try {
+          response = await fetchFn(`${baseUrl}${normalizedPath}`, {
+            method,
+            headers,
+            body: requestBody,
+            signal: attemptTimeoutMs > 0 ? AbortSignal.timeout(attemptTimeoutMs) : undefined,
+            ...(clientOptions.rejectRedirects ? { redirect: 'manual' as const } : {}),
+          })
+        } catch (error) {
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            return {
+              ok: false,
+              status: 'timeout',
+              retryAfterMs: null,
+              error: new AuroraApiError(0, 'timeout', `Request timed out after ${attemptTimeoutMs}ms`),
+            }
+          }
+          return {
+            ok: false,
+            status: 'network_error',
+            retryAfterMs: null,
+            error: new AuroraApiError(
+              0,
+              'network_error',
+              error instanceof Error ? error.message : 'Network request failed',
+            ),
+          }
+        }
+
+        if (
+          clientOptions.rejectRedirects
+          && (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400))
+        ) {
+          return {
+            ok: false,
+            status: response.status || 302,
+            retryAfterMs: null,
+            error: new AuroraApiError(0, 'network_error', 'AuroraCloud API redirected unexpectedly'),
+          }
+        }
+
+        if (!response.ok) {
+          let message = `${response.status} ${response.statusText}`
+          let code: string | null = null
+          try {
+            const json = await response.json() as { code?: unknown; error?: unknown; message?: unknown }
+            if (typeof json.code === 'string') code = json.code
+            if (typeof json.error === 'string') message = json.error
+            else if (typeof json.message === 'string') message = json.message
+          } catch {
+            // ignore parse failure
+          }
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
+          const retryAfterSeconds = retryAfterMs === null ? null : Math.ceil(retryAfterMs / 1000)
+          return {
+            ok: false,
+            status: response.status,
+            retryAfterMs,
+            error: new AuroraApiError(response.status, code, message, retryAfterSeconds),
+          }
+        }
+
+        if (response.status === 204) return { ok: true, status: 204, value: undefined as T }
+        try {
+          return { ok: true, status: response.status, value: await response.json() as T }
+        } catch (error) {
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
+            return {
+              ok: false,
+              status: isReadMethod ? 'timeout' : response.status,
+              retryAfterMs: null,
+              error: new AuroraApiError(0, 'timeout', `Request timed out after ${attemptTimeoutMs}ms`),
+            }
+          }
+          return { ok: false, status: response.status, retryAfterMs: null, error }
+        }
+      },
+      {
+        safeToRetry,
+        maxRetries,
+        timeoutMs,
+        onRetry(info) {
+          emitDiagnosticLog({
+            level: 'debug',
+            logger: 'aurora-mcp.http',
+            event: 'request_retry',
+            message: 'Retrying safe AuroraCloud request after transient failure.',
+            details: {
+              method,
+              path: safePath,
+              attempt: info.attempt,
+              nextAttempt: info.nextAttempt,
+              maxAttempts: info.maxAttempts,
+              status: info.status,
+              delayMs: info.delayMs,
+              source: info.source,
+            },
+          })
+        },
+        onComplete(info) {
+          recordHttpRequestDiagnostic({
+            method,
+            path: safePath,
+            status: info.status,
+            durationMs: info.durationMs,
+            retries: info.retries,
+          })
+          if (!info.ok && info.retries > 0 && info.exhaustedReason) {
+            emitDiagnosticLog({
+              level: 'warning',
+              logger: 'aurora-mcp.http',
+              event: 'request_retry_exhausted',
+              message: 'AuroraCloud request failed after exhausting safe retries.',
+              details: {
+                method,
+                path: safePath,
+                attempts: info.attempts,
+                retries: info.retries,
+                status: info.status,
+                reason: info.exhaustedReason,
+              },
+            })
+          }
+        },
+      },
+    )
   }
 
   const collection = (name: string): BackendCollection => ({
@@ -1994,26 +2987,21 @@ function createAuroraCloudClient(baseUrl: string): BackendClient {
         body: data,
       })
     },
-    async authWithPassword(email: string, password: string) {
-      const result = await request<{ user: Record<string, unknown>; accessToken: string }>(
-        auroraRoute('authLogin'),
-        { method: 'POST', body: { email, password } },
-      )
-      authStore.save(result.accessToken, result.user)
-      return { record: result.user, token: result.accessToken }
-    },
+    ...(clientOptions.disablePasswordAuth
+      ? {}
+      : {
+          async authWithPassword(email: string, password: string) {
+            const result = await request<{ user: Record<string, unknown>; accessToken: string }>(
+              auroraRoute('authLogin'),
+              { method: 'POST', body: { email, password } },
+            )
+            authStore.save(result.accessToken, result.user)
+            return { record: result.user, token: result.accessToken }
+          },
+        }),
   })
 
   return { authStore, filter, collection, request }
-}
-
-function readRetryAfterSeconds(value: string | null): number | null {
-  if (!value) return null
-  const seconds = Number(value)
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds)
-  const retryAt = Date.parse(value)
-  if (Number.isNaN(retryAt)) return null
-  return Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
 }
 
 function toQueryString(
