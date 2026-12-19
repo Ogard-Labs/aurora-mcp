@@ -366,8 +366,8 @@ function parseTableRow(line: string): string[] {
   const cells: string[] = []
   let current = ''
   for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
-      current += '|'
+    if (trimmed[i] === '\\' && (trimmed[i + 1] === '|' || trimmed[i + 1] === '\\')) {
+      current += trimmed[i + 1]
       i += 1
       continue
     }
@@ -745,7 +745,7 @@ function serializeNode(node: TipTapNode): string {
       const lines = rows.map((row) => {
         const cells = Array.from({ length: colCount }, (_, index) => {
           const cell = row.content?.[index]
-          return cell ? serializeListItemContent(cell).replace(/\|/g, '\\|') : ''
+          return cell ? serializeListItemContent(cell).replace(/\\/g, '\\\\').replace(/\|/g, '\\|') : ''
         })
         return `| ${cells.join(' | ')} |`
       })

@@ -447,4 +447,33 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
       assert.equal(readDeep.content, 'deep leaf')
     }
   })
+
+  // Table cells containing backslashes and pipes escape and round-trip losslessly.
+  const tableDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Pattern' }] }] },
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Note' }] }] },
+            ],
+          },
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'C:\\path\\|pipe' }] }] },
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'a | b \\ c' }] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+  const mdTable = tipTapDocToMarkdown(tableDoc)
+  assert.match(mdTable, /C:\\\\path\\\\\\\|pipe/)
+  assert.equal(tipTapDocToMarkdown(markdownToTipTapDoc(mdTable)), mdTable)
 })
