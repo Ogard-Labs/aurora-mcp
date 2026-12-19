@@ -21,7 +21,7 @@ const requiredReadmeText = [
   'Revoke all active tokens',
   'E2EE',
   'stdio',
-  '@ogard-labs/aurora-mcp@0.4.0',
+  '@ogard-labs/aurora-mcp@0.5.0',
   'read:tasks',
   'write:tasks',
 ]
@@ -66,7 +66,7 @@ test('dedicated setup guide covers keys, clients, verification, and revocation',
     'Settings → Workspace → MCP Access',
     'shown only once',
     'read:objects',
-    '@ogard-labs/aurora-mcp@0.4.0',
+    '@ogard-labs/aurora-mcp@0.5.0',
     'Claude Desktop',
     'developer settings',
     'Claude Code',
@@ -194,7 +194,7 @@ test('public docs use only the canonical scoped npm package', async () => {
   ])
   const docs = documents.join('\n')
 
-  assert.match(docs, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0/)
+  assert.match(docs, /npx -y @ogard-labs\/aurora-mcp@0\.5\.0/)
   assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp@/)
   assert.doesNotMatch(docs, /@henrikogard\/auroradocs-mcp\s+doctor/)
   assert.doesNotMatch(docs, /npx -y auroradocs-mcp(?:@|\s|`)/)
@@ -205,7 +205,7 @@ test('troubleshooting starts with doctor using the canonical package name and do
   const opening = troubleshooting.split('\n').slice(0, 6).join('\n')
 
   assert.match(opening, /npx @ogard-labs\/aurora-mcp doctor/)
-  assert.match(opening, /npx -y @ogard-labs\/aurora-mcp@0\.4\.0 doctor/)
+  assert.match(opening, /npx -y @ogard-labs\/aurora-mcp@0\.5\.0 doctor/)
   for (const text of [
     'AURORA_MCP_DEBUG=1',
     'AURORA_MAX_RETRIES',
@@ -326,7 +326,7 @@ test('public docs explain custom databases and the consent-gated local Obsidian 
     'create_template', 'create_from_template',
   ]) assert.ok(tools.includes(`\`${tool}\``), `Tool reference is missing ${tool}`)
 
-  assert.match(readme, /latest published package and current source version are\s+`0\.4\.0`/)
+  assert.match(readme, /latest published package and current source version are\s+`0\.5\.0`/)
   assert.match(obsidian, /Available since 0\.2\.1/)
   assert.doesNotMatch(readme, /not yet published/)
   assert.doesNotMatch(obsidian, /does not include these tools yet/)
@@ -579,8 +579,11 @@ test('docs cover the toolset table, read-only mode, deprecation marks, and stati
     assert.ok(profiles.includes(text), `docs/agent-profiles.md is missing: ${text}`)
   }
 
-  const unreleased = changelog.slice(0, changelog.indexOf('## [0.4.0]'))
-  assert.match(unreleased, /### Deprecated/)
-  assert.match(unreleased, /`search`/)
-  assert.match(unreleased, /`update_object_title`/)
+  const release050Start = changelog.indexOf('## [0.5.0]')
+  const release040Start = changelog.indexOf('## [0.4.0]')
+  assert.ok(release050Start !== -1 && release040Start > release050Start, 'CHANGELOG.md must include 0.5.0 before 0.4.0')
+  const release050 = changelog.slice(release050Start, release040Start)
+  assert.match(release050, /### Deprecated/)
+  assert.match(release050, /`search`/)
+  assert.match(release050, /`update_object_title`/)
 })

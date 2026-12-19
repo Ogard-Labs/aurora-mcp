@@ -5,7 +5,7 @@ import { validatePackageManifest } from './packageContentsCore.mjs'
 
 const validManifest = {
   name: '@ogard-labs/aurora-mcp',
-  version: '0.4.0',
+  version: '0.5.0',
   bin: { 'aurora-mcp': 'dist/index.js' },
   paths: [
     'package.json',
