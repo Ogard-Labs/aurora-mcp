@@ -475,5 +475,5 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
   }
   const mdTable = tipTapDocToMarkdown(tableDoc)
   assert.match(mdTable, /C:\\\\path\\\\\\\|pipe/)
-  assert.equal(tipTapDocToMarkdown(markdownToTipTapDoc(mdTable).doc), mdTable)
+  assert.equal(tipTapDocToMarkdown(markdownToTipTapDoc(mdTable).document), mdTable)
 })
