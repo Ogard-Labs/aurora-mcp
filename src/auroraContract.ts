@@ -206,10 +206,29 @@ export const DAILY_NOTE_OBJECT_TYPE = 'daily'
 export const DAILY_NOTE_COMPAT_OBJECT_TYPES = ['daily', 'note'] as const
 export const DAILY_NOTE_ICON = '📅'
 
+/** AuroraCloud OAuth 2.1 prefixes and canonical scopes (auroradocs `apps/api/src/lib/mcpOAuth.ts` & `mcpTokens.ts`, #60). */
+export const MCP_OAUTH_REQUEST_PREFIX = 'aur_oauth_req_'
+export const MCP_OAUTH_CODE_PREFIX = 'aur_oauth_code_'
+export const MCP_OAUTH_ACCESS_TOKEN_PREFIX = 'aur_oauth_mcp_'
+export const MCP_OAUTH_REFRESH_TOKEN_PREFIX = 'aur_oauth_rt_'
+export const MCP_OAUTH_EXCHANGE_TOKEN_PREFIX = 'aur_mcp_client_ox1.'
+export const MCP_OAUTH_RESOURCE_SECRET_PREFIX = 'aur_mcp_rs_'
+export const CANONICAL_MCP_SCOPES = [
+  'read:objects',
+  'read:content',
+  'write:objects',
+  'write:content',
+  'read:tasks',
+  'write:tasks',
+  'search',
+] as const
+
 /** AuroraCloud routes the server calls outside the collections API. */
 export const AURORA_ROUTES = {
   apiHealth: '/health',
   mcpWorkspaces: '/api/mcp/workspaces',
+  mcpObjectSearch: '/api/mcp/workspaces/:workspaceId/objects/search',
+  mcpObjectBacklinks: '/api/mcp/workspaces/:workspaceId/objects/:objectId/backlinks',
   importCapabilities: '/api/mcp/workspaces/:workspaceId/import-capabilities',
   knowledgeHealth: '/api/knowledge/workspaces/:workspaceId/health',
   knowledgeReindex: '/api/knowledge/workspaces/:workspaceId/reindex',
@@ -220,6 +239,8 @@ export const AURORA_ROUTES = {
   projectContext: '/api/mcp/workspaces/:workspaceId/projects/context',
   projectChanges: '/api/mcp/workspaces/:workspaceId/projects/:projectId/changes',
   objectAttachments: '/api/mcp/workspaces/:workspaceId/objects/:objectId/attachments',
+  oauthAuthorizationServerMetadata: '/.well-known/oauth-authorization-server',
+  oauthMcpExchange: '/oauth/mcp/exchange',
   authMe: '/auth/me',
   authLogin: '/auth/login',
   workspaceMembers: '/workspaces/:workspaceId/members',
@@ -466,10 +487,18 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
   },
   {
     id: 'knowledge-response-items',
-    what: 'knowledge responses list their sources in `items`',
+    what: 'knowledge responses list their sources in `items` with optional pagination fields',
     value: 'items',
     file: 'apps/api/src/lib/knowledge.ts',
-    source: 'type WorkspaceKnowledgeResponse = { workspaceId: string query: string | null limit: number items: WorkspaceKnowledgeSource[] }',
+    source: 'type WorkspaceKnowledgeResponse = { workspaceId: string query: string | null limit: number offset?: number total?: number hasMore?: boolean items: WorkspaceKnowledgeSource[] }',
+    usedBy: ['src/auroraClient.ts'],
+  },
+  {
+    id: 'knowledge-search-options',
+    what: 'knowledge search pagination options (offset, updatedBefore, type)',
+    value: 'updatedBefore',
+    file: 'apps/api/src/lib/knowledge.ts',
+    source: 'export type WorkspaceKnowledgeSearchOptions = { offset?: number updatedBefore?: string | null type?: string | null }',
     usedBy: ['src/auroraClient.ts'],
   },
   {
@@ -478,17 +507,96 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     value: MCP_PREFIX,
     file: 'apps/api/src/routes/mcp.ts',
     source: `for (const prefix of ['/mcp', '${MCP_PREFIX}'] as const)`,
-    usedBy: ['src/projectContext.ts'],
+    usedBy: ['src/projectContext.ts', 'src/auroraClient.ts'],
   },
-  ...(['projectContext', 'projectChanges'] as const).map((name): AuroraContractEntry => ({
+  ...(['projectContext', 'projectChanges', 'mcpObjectSearch', 'mcpObjectBacklinks'] as const).map((name): AuroraContractEntry => ({
     id: `route-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
-    what: `project route ${AURORA_ROUTES[name]}`,
+    what: `MCP route ${AURORA_ROUTES[name]}`,
     // Mounted under each MCP prefix; the prefix has its own entry.
     value: AURORA_ROUTES[name].slice(MCP_PREFIX.length),
     file: 'apps/api/src/routes/mcp.ts',
     source: `\`\${prefix}${AURORA_ROUTES[name].slice(MCP_PREFIX.length)}\``,
-    usedBy: ['src/projectContext.ts'],
+    usedBy: name.startsWith('project') ? ['src/projectContext.ts'] : ['src/auroraClient.ts'],
   })),
+  {
+    id: 'route-oauth-authorization-server-metadata',
+    what: 'OAuth 2.1 RFC 8414 authorization server metadata route',
+    value: AURORA_ROUTES.oauthAuthorizationServerMetadata,
+    file: 'apps/api/src/routes/mcpOAuth.ts',
+    source: `oauthApp.get('${AURORA_ROUTES.oauthAuthorizationServerMetadata}',`,
+    usedBy: ['src/remoteHttpAuth.ts', 'docs/remote-http.md'],
+  },
+  {
+    id: 'route-oauth-mcp-exchange',
+    what: 'OAuth 2.1 direct resource-server token exchange route',
+    value: AURORA_ROUTES.oauthMcpExchange,
+    file: 'apps/api/src/routes/mcpOAuth.ts',
+    source: `oauthApp.post('${AURORA_ROUTES.oauthMcpExchange}',`,
+    usedBy: ['src/remoteHttpConfig.ts', 'src/remoteHttpAuth.ts'],
+  },
+  {
+    id: 'oauth-request-prefix',
+    what: 'OAuth authorization request prefix',
+    value: MCP_OAUTH_REQUEST_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_REQUEST_PREFIX = '${MCP_OAUTH_REQUEST_PREFIX}'`,
+    usedBy: ['src/diagnostics.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'oauth-code-prefix',
+    what: 'OAuth authorization code prefix',
+    value: MCP_OAUTH_CODE_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_CODE_PREFIX = '${MCP_OAUTH_CODE_PREFIX}'`,
+    usedBy: ['src/diagnostics.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'oauth-access-token-prefix',
+    what: 'OAuth access token prefix',
+    value: MCP_OAUTH_ACCESS_TOKEN_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_ACCESS_TOKEN_PREFIX = '${MCP_OAUTH_ACCESS_TOKEN_PREFIX}'`,
+    usedBy: ['src/diagnostics.ts', 'src/doctor.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'oauth-refresh-token-prefix',
+    what: 'OAuth refresh token prefix',
+    value: MCP_OAUTH_REFRESH_TOKEN_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_REFRESH_TOKEN_PREFIX = '${MCP_OAUTH_REFRESH_TOKEN_PREFIX}'`,
+    usedBy: ['src/diagnostics.ts', 'src/doctor.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'oauth-exchange-token-prefix',
+    what: 'OAuth exchanged API credential prefix',
+    value: MCP_OAUTH_EXCHANGE_TOKEN_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_EXCHANGE_TOKEN_PREFIX = '${MCP_OAUTH_EXCHANGE_TOKEN_PREFIX}'`,
+    usedBy: ['src/remoteHttpAuth.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'oauth-resource-secret-prefix',
+    what: 'OAuth resource server secret prefix',
+    value: MCP_OAUTH_RESOURCE_SECRET_PREFIX,
+    file: 'apps/api/src/lib/mcpOAuth.ts',
+    source: `export const MCP_OAUTH_RESOURCE_SECRET_PREFIX = '${MCP_OAUTH_RESOURCE_SECRET_PREFIX}'`,
+    usedBy: ['src/diagnostics.ts', 'src/doctor.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'canonical-mcp-scopes',
+    what: 'canonical MCP OAuth grant scopes',
+    value: CANONICAL_MCP_SCOPES.map((scope) => `'${scope}',`).join(' '),
+    file: 'apps/api/src/lib/mcpTokens.ts',
+    source: `export const MCP_SCOPES: readonly McpScope[] = [ ${CANONICAL_MCP_SCOPES.map((scope) => `'${scope}',`).join(' ')} ]`,
+    usedBy: ['src/remoteHttpConfig.ts'],
+    lineEnd: true,
+  },
   {
     id: 'route-object-attachments',
     what: 'attachment upload route',

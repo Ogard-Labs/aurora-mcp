@@ -25,6 +25,7 @@ import {
   type RemoteMcpScope,
 } from './remoteHttpConfig.js'
 import { REMOTE_HTTP_DISABLED_TOOLS } from './server.js'
+import { isToolEnabled, TOOL_TOOLSETS, type ToolSelection } from './toolSelection.js'
 
 /** Maximum allowed lifetime for a short-lived exchanged `aur_mcp_client_` API credential (seconds). */
 export const MAX_EXCHANGED_TOKEN_TTL_SECONDS = 3600
@@ -294,8 +295,12 @@ export async function authenticateRemoteMcpRequest(
     }
   }
 
-  const state: { resolved: { client: BackendClient; grant: GrantedWorkspace } | null } = {
+  const state: {
+    resolved: { client: BackendClient; grant: GrantedWorkspace } | null
+    rateLimited: { retryAfter: string | null } | null
+  } = {
     resolved: null,
+    rateLimited: null,
   }
 
   const verifier: OAuthTokenVerifier = {
@@ -331,6 +336,15 @@ export async function authenticateRemoteMcpRequest(
 
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
         throw new OAuthError(OAuthErrorCode.ServerError, 'Authorization exchange redirected unexpectedly')
+      }
+
+      if (response.status === 429) {
+        const rawRetryAfter = response.headers.get('retry-after')?.trim() ?? null
+        const safeRetryAfter = rawRetryAfter && /^[\u0020-\u007E]{1,128}$/.test(rawRetryAfter)
+          ? rawRetryAfter
+          : null
+        state.rateLimited = { retryAfter: safeRetryAfter }
+        throw new OAuthError(OAuthErrorCode.ServerError, 'Authorization exchange rate limit exceeded')
       }
 
       if (response.status !== 200) {
@@ -407,6 +421,12 @@ export async function authenticateRemoteMcpRequest(
       try {
         grants = await runWithIsolatedAuroraClient(client, () => listGrantedWorkspaces())
       } catch (error) {
+        if (error instanceof AuroraApiError && error.status === 429) {
+          state.rateLimited = {
+            retryAfter: error.retryAfterSeconds !== null ? String(error.retryAfterSeconds) : null,
+          }
+          throw new OAuthError(OAuthErrorCode.ServerError, 'Workspace grant lookup rate limit exceeded')
+        }
         if (error instanceof AuroraApiError && (error.status === 401 || error.status === 403)) {
           throw new OAuthError(OAuthErrorCode.InvalidToken, 'Workspace grant is invalid, expired, or revoked')
         }
@@ -480,6 +500,23 @@ export async function authenticateRemoteMcpRequest(
     }
     return { ok: true, value: { authInfo, client: resolved.client, grant: resolved.grant } }
   } catch (error) {
+    if (state.rateLimited) {
+      const headers: Record<string, string> = {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      }
+      if (state.rateLimited.retryAfter) headers['Retry-After'] = state.rateLimited.retryAfter
+      return {
+        ok: false,
+        response: Response.json(
+          {
+            error: 'rate_limited',
+            error_description: 'Too many requests. Retry after the indicated delay.',
+          },
+          { status: 429, headers },
+        ),
+      }
+    }
     return {
       ok: false,
       response: withNoStoreSecurityHeaders(bearerAuthChallengeResponse(error, challengeOptions)),
@@ -491,10 +528,14 @@ function hasNonEmptyProperty(args: Record<string, unknown>, key: string): boolea
   return Object.hasOwn(args, key) && args[key] !== undefined
 }
 
-function requiredScopesForToolCall(
+/**
+ * Explicit required-scope mapping for every catalog tool over remote HTTP.
+ * Returns `null` when a tool name is unmapped so callers and tests can fail closed.
+ */
+export function lookupRequiredScopesForToolCall(
   name: string,
-  rawArgs: unknown,
-): readonly RemoteMcpScope[] {
+  rawArgs: unknown = {},
+): readonly RemoteMcpScope[] | null {
   if (REMOTE_HTTP_DISABLED_TOOLS.has(name)) return []
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
     ? rawArgs as Record<string, unknown>
@@ -512,6 +553,7 @@ function requiredScopesForToolCall(
     case 'list_objects':
     case 'list_recent':
     case 'wiki_recent':
+    case 'wiki_health':
     case 'get_object':
     case 'list_workspace_members':
     case 'list_task_statuses':
@@ -525,6 +567,10 @@ function requiredScopesForToolCall(
 
     case 'read_canvas':
     case 'wiki_get_page':
+    case 'list_backlinks':
+    case 'list_comments':
+    case 'list_saved_views':
+    case 'run_saved_view':
       return ['read:objects', 'read:content']
 
     case 'wiki_search':
@@ -544,6 +590,7 @@ function requiredScopesForToolCall(
     case 'restore_object':
     case 'update_object_type':
     case 'apply_custom_database_plan':
+    case 'wiki_reindex':
       return ['read:objects', 'write:objects']
 
     case 'create_template': {
@@ -557,7 +604,7 @@ function requiredScopesForToolCall(
     case 'update_object': {
       const dryRun = args['dry_run'] === true
       const hasTitle = hasNonEmptyProperty(args, 'title')
-      const hasContent = hasNonEmptyProperty(args, 'content')
+      const hasContent = hasNonEmptyProperty(args, 'text') || hasNonEmptyProperty(args, 'content')
       const scopes: RemoteMcpScope[] = ['read:objects']
       if (dryRun) {
         if (hasContent) scopes.push('read:content')
@@ -574,6 +621,7 @@ function requiredScopesForToolCall(
         : ['read:objects', 'read:content', 'write:content']
 
     case 'append_block':
+    case 'append_to_daily_note':
       return ['read:objects', 'read:content', 'write:content']
 
     case 'create_artifact':
@@ -592,6 +640,14 @@ function requiredScopesForToolCall(
     case 'create_task':
       return ['read:objects', 'write:objects', 'write:tasks']
 
+    case 'quick_add_task':
+      return args['dry_run'] === true
+        ? ['read:objects', 'read:tasks']
+        : ['read:objects', 'read:tasks', 'write:objects', 'write:tasks']
+
+    case 'create_tasks':
+      return ['read:objects', 'read:tasks', 'write:objects', 'write:tasks']
+
     case 'update_task': {
       const scopes: RemoteMcpScope[] = ['read:objects', 'read:tasks', 'write:tasks']
       if (hasNonEmptyProperty(args, 'title')) scopes.push('write:objects')
@@ -602,11 +658,23 @@ function requiredScopesForToolCall(
       return ['read:objects', 'read:tasks', 'write:tasks', 'write:objects']
 
     default:
-      return []
+      return null
   }
 }
 
-export function requiredScopesForMcpPayload(parsedBody: unknown): RemoteMcpScope[] {
+export function requiredScopesForToolCall(
+  name: string,
+  rawArgs: unknown = {},
+): readonly RemoteMcpScope[] {
+  const mapped = lookupRequiredScopesForToolCall(name, rawArgs)
+  // Fail closed for any unmapped tool name so a new tool can never bypass scope checks.
+  return mapped ?? REMOTE_MCP_SCOPES
+}
+
+export function requiredScopesForMcpPayload(
+  parsedBody: unknown,
+  toolSelection?: ToolSelection,
+): RemoteMcpScope[] {
   const messages = Array.isArray(parsedBody) ? parsedBody : [parsedBody]
   const required = new Set<RemoteMcpScope>()
 
@@ -623,6 +691,9 @@ export function requiredScopesForMcpPayload(parsedBody: unknown): RemoteMcpScope
     if (method === 'tools/call') {
       const name = paramsRecord['name']
       if (typeof name === 'string') {
+        if (toolSelection && Object.hasOwn(TOOL_TOOLSETS, name) && !isToolEnabled(name, toolSelection)) {
+          continue
+        }
         for (const scope of requiredScopesForToolCall(name, paramsRecord['arguments'])) {
           required.add(scope)
         }
@@ -646,7 +717,7 @@ export function scopeChallengeForMcpPayload(
   authInfo: AuthInfo,
   config: RemoteHttpConfig,
 ): Response | undefined {
-  const requiredScopes = requiredScopesForMcpPayload(parsedBody)
+  const requiredScopes = requiredScopesForMcpPayload(parsedBody, config.toolSelection)
   if (requiredScopes.length === 0) return undefined
   const granted = new Set(authInfo.scopes)
   if (requiredScopes.every((scope) => granted.has(scope))) return undefined

@@ -61,10 +61,14 @@ explicit CLI invocation (`aurora-mcp serve --http` or `node dist/http.js`) and
 ### Trust boundaries
 
 - **Authorization Server (AuroraCloud at `AURORA_API_URL` origin)**:
-  - Owns user authentication, pre-registered OAuth clients, S256 PKCE
-    verification, workspace owner consent UI, RFC 8414 Authorization Server
-    metadata (`/.well-known/oauth-authorization-server`), token issuance,
-    revocation, and `POST /oauth/mcp/exchange`.
+  - Owns user authentication, OAuth client registration (pre-registered clients,
+    verified Client ID Metadata Documents / CIMD, and rate-limited RFC 7591
+    Dynamic Client Registration for public PKCE clients), S256 PKCE
+    verification, workspace owner consent UI (displaying client registration
+    provenance and redirect host), RFC 8414 Authorization Server metadata
+    (`/.well-known/oauth-authorization-server`), token issuance and rotating
+    single-use refresh tokens (`aur_oauth_rt_`), revocation, and
+    `POST /oauth/mcp/exchange`.
   - Enforces workspace membership, member role (viewers cannot write), exact
     scopes, E2EE plaintext-write blocks, rate limits, and audit logs on every
     REST API call.
@@ -106,9 +110,13 @@ explicit CLI invocation (`aurora-mcp serve --http` or `node dist/http.js`) and
   - The `obsidian_import` prompt and its completions are hidden and refused.
   - Custom database plans (`plan_custom_database` /
     `apply_custom_database_plan`) never read or write local disk in remote HTTP
-    mode and are isolated in memory by grant ID. Across multiple stateless
-    replicas (or after process restart), an unfound plan fails closed and must
-    be re-planned on the active instance.
+    mode and are isolated in memory by `${clientId}:${grantId}` (both OAuth
+    client ID and workspace grant ID). Across multiple stateless replicas (or
+    after process restart), an unfound plan fails closed and must be re-planned
+    on the active instance.
+  - Operator-configured `AURORA_MCP_TOOLSETS` and `AURORA_MCP_READ_ONLY` are
+    validated at startup and enforced on both `tools/list` and `tools/call`
+    alongside the disabled local Obsidian tools.
 - **E2EE boundary**: Remote MCP never holds end-to-end encryption keys. Locked
   E2EE content continues to return explicit `encrypted_locked` / unavailable
   states, and AuroraCloud blocks plaintext writes to E2EE workspaces.
@@ -129,7 +137,9 @@ separate AuroraCloud OAuth 2.1 Authorization Server implementation.
 - **Protected Resource Metadata (RFC 9728)**: Served by this resource server at
   the RFC 9728 path-inserted well-known URL
   (`/.well-known/oauth-protected-resource<resource-pathname>`, e.g.
-  `/.well-known/oauth-protected-resource/mcp`):
+  `/.well-known/oauth-protected-resource/mcp`). When `AURORA_MCP_RESOURCE_URL`
+  has pathname `/mcp`, the root fallback `/.well-known/oauth-protected-resource`
+  is also served for clients that probe the root PRM path:
 
   ```json
   {
@@ -150,8 +160,16 @@ separate AuroraCloud OAuth 2.1 Authorization Server implementation.
   ```
 
 - **Authorization Server expectations (AuroraCloud)**:
-  - Pre-registered OAuth clients only (no unauthenticated dynamic registration).
-  - Authorization Code grant with mandatory `S256` PKCE.
+  - Advertises RFC 8414 metadata at `/.well-known/oauth-authorization-server`
+    including `registration_endpoint`,
+    `client_id_metadata_document_supported: true`, and
+    `grant_types_supported: ["authorization_code", "refresh_token"]`.
+  - Supports pre-registered OAuth clients, verified HTTPS Client ID Metadata
+    Documents (CIMD), and rate-limited RFC 7591 Dynamic Client Registration
+    (DCR, public PKCE-only clients).
+  - Authorization Code grant with mandatory `S256` PKCE plus rotating,
+    single-use, family-tracked refresh tokens (`aur_oauth_rt_`) whose replay
+    revokes the entire token family.
   - Exact canonical grant scopes only: `read:objects`, `read:content`,
     `write:objects`, `write:content`, `read:tasks`, `write:tasks`, `search`.
     Legacy `tasks` is not supported for remote OAuth.
@@ -190,7 +208,8 @@ directly (`redirect: 'manual'`):
     "token_type": "Bearer",
     "expires_in": 60,
     "scope": "read:objects read:content",
-    "resource": "https://mcp.aurora.ink/mcp"
+    "resource": "https://mcp.aurora.ink/mcp",
+    "client_id": "oauth-client-id"
   }
   ```
 
@@ -215,8 +234,10 @@ directly (`redirect: 'manual'`):
     `WWW-Authenticate: Bearer error="insufficient_scope", ...`.
   - Other `400` / `401` / `403` (invalid, expired, revoked, wrong audience,
     disabled policy) → `401` with `WWW-Authenticate: Bearer error="invalid_token", ...`.
-  - Any `3xx` redirect, `429`, `5xx`, timeout, or malformed payload → fail
-    closed with `500` (`server_error`), never following redirects.
+  - `429 Too Many Requests` → preserved as HTTP `429` with the upstream
+    `Retry-After` header (when present) and `Cache-Control: no-store`.
+  - Any `3xx` redirect, `5xx`, timeout, or malformed payload → fail closed with
+    `500` (`server_error`), never following redirects.
 
 ## Operator guide
 
@@ -249,6 +270,8 @@ node dist/http.js
 | `AURORA_REQUEST_TIMEOUT_MS` | No | `30000` | Upstream timeout (ms) for `/oauth/mcp/exchange` and AuroraCloud REST calls (`50`–`120000`). |
 | `AURORA_MCP_MAX_BODY_BYTES` | No | `4194304` | Maximum JSON-RPC request body size in bytes (`1024`–`16777216`). |
 | `AURORA_MCP_RESOURCE_NAME` | No | `Aurora MCP` | Display name advertised in RFC 9728 metadata. |
+| `AURORA_MCP_TOOLSETS` | No | *(all)* | Optional comma-separated toolsets to expose over remote HTTP (same names as stdio; invalid names fail startup closed; `obsidian` remains disabled over HTTP). |
+| `AURORA_MCP_READ_ONLY` | No | `false` | Optional `1` or `true` to hide and refuse all write tools over remote HTTP on both `tools/list` and `tools/call`. |
 | `AURORA_MCP_ALLOW_INSECURE_LOOPBACK_HTTP` | No | `false` | **Local development only.** Allows `http://` URLs strictly on loopback (`localhost`, `127.0.0.1`, `[::1]`) and requires `AURORA_MCP_HTTP_HOST` to bind to loopback. Never enable in production. |
 
 Do **not** set `AURORA_API_TOKEN`, `AURORA_WORKSPACE_ID`, `AURORA_API_EMAIL`,

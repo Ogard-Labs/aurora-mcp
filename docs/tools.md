@@ -177,20 +177,19 @@ including object lookup and startup membership verification.
 ### Cursor pagination and bounded reads
 
 `list_objects`, `list_recent`, `search_objects`, `search`, `wiki_search`,
-`list_backlinks`, `list_comments`, `list_saved_views`, and `run_saved_view`
-accept an optional opaque `cursor` and return `next_cursor` (`string | null`)
-plus an optional `remaining` count. Cursors encode the query fingerprint, sort
-order, page/offset, and a snapshot `updated_at` ceiling captured on page 1, so
-new edits do not shift later pages and a cursor from one query or workspace is
-rejected if reused on another. Text output ends with `… N more (use cursor …)`
-when more pages remain.
+`list_tasks`, `list_backlinks`, `list_comments`, `list_saved_views`, and
+`run_saved_view` accept an optional opaque `cursor` and return `next_cursor`
+(`string | null`) plus an optional `remaining` count. Cursors encode the query
+fingerprint, sort order, page/offset, and a snapshot `updated_at` ceiling
+captured on page 1, so new edits do not shift later pages and a cursor from one
+query or workspace is rejected if reused on another. Text output ends with
+`… N more (use cursor …)` when more pages remain.
 
-Note on current AuroraCloud search limits: `GET /api/knowledge/workspaces/:workspaceId/search`
-currently caps ranked results at 50 per query without a server-side `offset`, so
-`wiki_search`, `search_objects`, and `search` paginate stably within that
-50-result window on current AuroraCloud servers; `list_objects`, `list_recent`,
-`list_backlinks`, `list_comments`, `list_saved_views`, and `run_saved_view`
-page stably past 50 items.
+`wiki_search`, `search_objects`, `search`, and `list_backlinks` pass `offset`
+and `updatedBefore` to AuroraCloud to paginate stably past 50 items, with clean
+backward-compatible fallbacks for older servers. `search_objects` and `search`
+use the `read:objects`-only `/api/mcp/workspaces/:workspaceId/objects/search`
+endpoint (falling back on `404` to knowledge search on older servers).
 
 `get_object` bounds content output to prevent large pages from filling agent
 context:
@@ -218,11 +217,14 @@ return their full content with `truncated: false` and unchanged text formatting.
   health check when results are empty or sparse (`<= 2` items) and attach a
   short `note` pointing to `wiki_health` only when the index is stale or
   unavailable.
-- `list_backlinks` reads server-computed backlinks (currently covering note-like
-  types `page`, `note`, `daily`, and `task` on AuroraCloud; database
-  `relation_edges` are not exposed to MCP tokens) and fetches one bounded
-  content batch per page to extract link snippets, flagging encrypted linking
-  pages without leaking ciphertext.
+- `list_backlinks` uses AuroraCloud's paginated backlinks endpoint
+  (`/api/mcp/workspaces/:workspaceId/objects/:objectId/backlinks`), covering
+  all readable non-template, non-hidden object types (pages, notes, daily
+  notes, tasks, projects, custom object types, and database rows) plus
+  non-encrypted database `relation_edges` with server-computed snippets,
+  per-source `updated_at` pagination past 50 items, and encrypted-source flags
+  without leaking ciphertext. Older servers without the endpoint fall back
+  cleanly on `404`.
 - `list_comments` reads non-deleted comments on an object with member/guest
   author resolution, thread resolution inheritance (`include_resolved`), and
   anchored block text (`block_id`), flagging encrypted bodies and anchors.

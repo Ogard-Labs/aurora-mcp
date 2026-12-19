@@ -396,3 +396,70 @@ test('MCP server advertises logging capability, honours logging/setLevel, and em
     }
   })
 })
+
+test('redaction strips all Aurora OAuth token prefixes and sensitive OAuth detail keys', () => {
+  const oauthTokens = [
+    'aur_mcp_legacy_synth_1',
+    'aur_mcp_client_synth_2',
+    'aur_mcp_rs_synth_3',
+    'aur_oauth_mcp_synth_4',
+    'aur_oauth_rt_synth_5',
+    'aur_oauth_code_synth_6',
+    'aur_oauth_req_synth_7',
+  ]
+  const oauthSecretValues = [
+    'pkce-verifier-secret-value',
+    'pkce-challenge-value',
+    'oauth-client-secret-value',
+    'oauth-rs-secret-value',
+    'oauth-id-token-value',
+    'oauth-csrf-state-value',
+    'oauth-authz-code-value',
+  ]
+
+  const rawText = [
+    ...oauthTokens,
+    `code_verifier=${oauthSecretValues[0]}`,
+    `code_challenge=${oauthSecretValues[1]}`,
+    `client_secret=${oauthSecretValues[2]}`,
+    `resource_server_secret=${oauthSecretValues[3]}`,
+    `id_token=${oauthSecretValues[4]}`,
+    `state=${oauthSecretValues[5]}`,
+    `authorization_code=${oauthSecretValues[6]}`,
+  ].join(' ')
+  const scrubbed = redactSensitiveText(rawText)
+  for (const secret of [...oauthTokens, ...oauthSecretValues]) {
+    assert.equal(scrubbed.includes(secret), false, `redactSensitiveText leaked ${secret}: ${scrubbed}`)
+  }
+
+  for (const token of oauthTokens) {
+    assert.equal(
+      sanitizeRequestPath(`/oauth/mcp/${token}`),
+      '/oauth/mcp/[REDACTED]',
+      `sanitizeRequestPath must redact ${token}`,
+    )
+  }
+
+  const logData = buildMcpLogData({
+    level: 'warning',
+    logger: 'aurora-mcp.oauth',
+    event: 'oauth_test',
+    message: `Rejected ${oauthTokens.join(', ')}`,
+    details: {
+      area: 'oauth',
+      code_verifier: oauthSecretValues[0],
+      code_challenge: oauthSecretValues[1],
+      client_secret: oauthSecretValues[2],
+      resource_server_secret: oauthSecretValues[3],
+      id_token: oauthSecretValues[4],
+      state: oauthSecretValues[5],
+      authorization_code: oauthSecretValues[6],
+      safeStatus: 401,
+    },
+  })
+  const serialized = JSON.stringify(logData)
+  for (const secret of [...oauthTokens, ...oauthSecretValues]) {
+    assert.equal(serialized.includes(secret), false, `buildMcpLogData leaked ${secret}: ${serialized}`)
+  }
+  assert.deepEqual(logData['details'], { area: 'oauth', safeStatus: 401 })
+})

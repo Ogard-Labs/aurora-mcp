@@ -40,13 +40,19 @@ stdio clients. `https://api.aurora.ink` is the AuroraCloud REST API used by
 the local process, not an MCP endpoint.
 
 The repository also includes an opt-in stateless Streamable HTTP resource
-server (`aurora-mcp serve --http`, disabled by default) for both Aurora-hosted
-and self-hosted deployments. It requires an AuroraCloud OAuth 2.1 Authorization
-Server (tracked separately in AuroraCloud) and is not a live hosted service
-until that rollout and deployment complete. Remote HTTP mode disables local
-Obsidian vault access, local disk persistence, and server-global tokens, and
+server (`aurora-mcp serve --http`, disabled by default with
+`AURORA_MCP_HTTP_ENABLED=false`) for both Aurora-hosted and self-hosted
+deployments. It pairs with AuroraCloud's OAuth 2.1 Authorization Server (also
+disabled by default until rollout and deployment complete), supporting
+pre-registered clients, verified Client ID Metadata Documents (CIMD),
+rate-limited RFC 7591 Dynamic Client Registration, and rotating refresh tokens
+with explicit workspace-owner consent. Remote HTTP mode disables local Obsidian
+vault access, local disk persistence, and server-global tokens, enforces
+`AURORA_MCP_TOOLSETS` / `AURORA_MCP_READ_ONLY` and per-tool scope checks,
 isolates every request with a short-lived exchanged `aur_mcp_client_`
-credential for one grant. See [Remote Streamable HTTP](remote-http.md).
+credential for one grant (plus per-client plan isolation), and redacts all
+Aurora and OAuth token prefixes from diagnostics. See
+[Remote Streamable HTTP](remote-http.md).
 
 Do not expose the stdio process through a network proxy or paste its credential
 into an arbitrary hosted agent service.

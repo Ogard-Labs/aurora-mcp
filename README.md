@@ -294,9 +294,13 @@ the old token. Tokens cannot be extended or recovered.
 
 ## Security model
 
-- The MCP protocol process is local and stdio-only; Aurora does not provide
-  a hosted MCP HTTP, SSE, or OAuth endpoint. The server speaks MCP 2026-07-28
-  and still serves 2025-era stdio clients.
+- By default the MCP protocol process is local over stdio and does not listen
+  on a network port. An opt-in stateless Streamable HTTP resource server
+  (`aurora-mcp serve --http`, disabled by default with
+  `AURORA_MCP_HTTP_ENABLED=false`) is also available for Aurora-hosted and
+  self-hosted deployments backed by AuroraCloud OAuth 2.1 (see
+  [Remote Streamable HTTP](docs/remote-http.md)). The server speaks MCP
+  2026-07-28 and still serves 2025-era stdio clients.
 - AuroraCloud checks workspace membership, token scopes, the member's current
   role, expiry, revocation, rate limits, and audit events on requests.
 - E2EE content that is locked or unavailable is reported that way. The server
@@ -315,6 +319,7 @@ report a vulnerability, follow [SECURITY.md](SECURITY.md).
 - [Hermes and OpenClaw agent profiles](docs/agent-profiles.md)
 - [Agent planning and knowledge roadmap](docs/agent-planning-knowledge-roadmap.md)
 - [Security boundaries](docs/security.md)
+- [Remote Streamable HTTP (OAuth 2.1)](docs/remote-http.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

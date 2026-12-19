@@ -1,4 +1,5 @@
 import { getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/server'
+import { DEFAULT_TOOL_SELECTION, resolveToolSelection, type ToolSelection } from './toolSelection.js'
 
 /**
  * Canonical AuroraCloud MCP grant scopes exposed over remote OAuth 2.1.
@@ -61,6 +62,7 @@ export type RemoteHttpConfigInput = {
   requestTimeoutMs?: number
   maxRequestBodySize?: number
   resourceName?: string
+  toolSelection?: ToolSelection
 }
 
 export type RemoteHttpConfig = {
@@ -89,6 +91,7 @@ export type RemoteHttpConfig = {
   readonly requestTimeoutMs: number
   readonly maxRequestBodySize: number
   readonly resourceName: string
+  readonly toolSelection: ToolSelection
 }
 
 export function isLoopbackUrlHostname(hostname: string): boolean {
@@ -291,6 +294,7 @@ export function normalizeRemoteHttpConfig(
     'AURORA_MCP_MAX_BODY_BYTES',
   )
   const resourceName = (input.resourceName ?? DEFAULT_REMOTE_RESOURCE_NAME).trim() || DEFAULT_REMOTE_RESOURCE_NAME
+  const toolSelection = input.toolSelection ?? DEFAULT_TOOL_SELECTION
 
   const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceUrl)
   const resourceMetadataPath = new URL(resourceMetadataUrl).pathname
@@ -311,6 +315,7 @@ export function normalizeRemoteHttpConfig(
     requestTimeoutMs,
     maxRequestBodySize,
     resourceName,
+    toolSelection,
   }
 }
 
@@ -364,6 +369,15 @@ export function resolveRemoteHttpConfig(
     ? rawOrigins.split(',').map((entry) => entry.trim())
     : []
 
+  let toolSelection: ToolSelection
+  try {
+    toolSelection = resolveToolSelection(env)
+  } catch (error) {
+    throw new RemoteHttpConfigError(
+      error instanceof Error ? error.message : 'Invalid Aurora MCP tool selection configuration.',
+    )
+  }
+
   return normalizeRemoteHttpConfig({
     apiUrl: env['AURORA_API_URL'] ?? '',
     resourceUrl: env['AURORA_MCP_RESOURCE_URL'] ?? '',
@@ -376,5 +390,6 @@ export function resolveRemoteHttpConfig(
     requestTimeoutMs: parseOptionalIntEnv(env['AURORA_REQUEST_TIMEOUT_MS'], 'AURORA_REQUEST_TIMEOUT_MS'),
     maxRequestBodySize: parseOptionalIntEnv(env['AURORA_MCP_MAX_BODY_BYTES'], 'AURORA_MCP_MAX_BODY_BYTES'),
     resourceName: env['AURORA_MCP_RESOURCE_NAME'],
+    toolSelection,
   })
 }

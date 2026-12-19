@@ -21,6 +21,10 @@ import {
   startRemoteMcpHttpServer,
 } from './http.js'
 import {
+  lookupRequiredScopesForToolCall,
+  requiredScopesForToolCall,
+} from './remoteHttpAuth.js'
+import {
   REMOTE_MCP_SCOPES,
   RemoteHttpConfigError,
   resolveRemoteHttpConfig,
@@ -31,6 +35,8 @@ import {
   REMOTE_HTTP_DISABLED_PROMPTS,
   REMOTE_HTTP_DISABLED_TOOLS,
 } from './server.js'
+import { getToolDefinitions } from './toolCatalog.js'
+import { resolveToolSelection } from './toolSelection.js'
 
 const RS_ID = 'aurora-rs-test'
 const RS_SECRET = 'rs-secret-value-not-to-be-logged'
@@ -45,6 +51,7 @@ type SyntheticOAuthEntry = {
   revoked?: boolean
   expired?: boolean
   redirectTo?: string
+  rateLimitRetryAfter?: string
   clientId?: string
   grants: GrantedWorkspace[]
   delayMs?: number
@@ -190,6 +197,15 @@ function createFakeIssuerAndAuroraApi(options: {
           status: 302,
           headers: { location: entry.redirectTo },
         })
+      }
+      if (entry.rateLimitRetryAfter !== undefined) {
+        return Response.json(
+          { error: 'rate_limited', error_description: 'Too many requests' },
+          {
+            status: 429,
+            headers: entry.rateLimitRetryAfter ? { 'Retry-After': entry.rateLimitRetryAfter } : {},
+          },
+        )
       }
       if (entry.revoked || entry.expired) {
         return Response.json({ error: 'invalid_token' }, { status: 401 })
@@ -1118,6 +1134,7 @@ test('stateless Streamable HTTP passes tool, resource, prompt, and completion pa
         { id: 'obj-a-1', title: 'Alpha Roadmap', type: 'page', icon: null },
         { id: 'proj-a-1', title: 'Alpha Launch', type: 'project', icon: null },
       ],
+      next_cursor: null,
     })
 
     const objectResult = await modernClient.callTool({
@@ -1527,5 +1544,263 @@ test('concurrent requests isolate credentials, grants, and custom-database plans
     if (previousStateDir === undefined) delete process.env['AURORA_MCP_STATE_DIR']
     else process.env['AURORA_MCP_STATE_DIR'] = previousStateDir
     await rm(stateDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+// ── 7. Scope completeness, new tools, toolsets/read-only, cross-client isolation, 429, root PRM ──
+
+test('every catalog tool is explicitly mapped in remoteHttpAuth and unmapped tools fail closed', () => {
+  for (const tool of getToolDefinitions()) {
+    const mapped = lookupRequiredScopesForToolCall(tool.name, {})
+    assert.notEqual(mapped, null, `Catalog tool "${tool.name}" must be explicitly mapped in remoteHttpAuth.ts`)
+  }
+
+  // Unmapped tools fail closed demanding every canonical scope.
+  assert.equal(lookupRequiredScopesForToolCall('__unmapped_future_tool__', {}), null)
+  assert.deepEqual(requiredScopesForToolCall('__unmapped_future_tool__', {}), [...REMOTE_MCP_SCOPES])
+
+  // Explicit assertions for all 9 new tools + update_object.text + search_objects.
+  assert.deepEqual(requiredScopesForToolCall('search_objects', { query: 'x' }), ['read:objects'])
+  assert.deepEqual(requiredScopesForToolCall('search', { query: 'x' }), ['read:objects'])
+  assert.deepEqual(requiredScopesForToolCall('wiki_health', {}), ['read:objects'])
+  assert.deepEqual(requiredScopesForToolCall('wiki_reindex', {}), ['read:objects', 'write:objects'])
+  assert.deepEqual(requiredScopesForToolCall('list_backlinks', { id: 'o1' }), ['read:objects', 'read:content'])
+  assert.deepEqual(requiredScopesForToolCall('list_comments', { id: 'o1' }), ['read:objects', 'read:content'])
+  assert.deepEqual(requiredScopesForToolCall('list_saved_views', {}), ['read:objects', 'read:content'])
+  assert.deepEqual(requiredScopesForToolCall('run_saved_view', { view_id: 'v1' }), ['read:objects', 'read:content'])
+  assert.deepEqual(requiredScopesForToolCall('quick_add_task', { text: 'Buy milk', dry_run: true }), ['read:objects', 'read:tasks'])
+  assert.deepEqual(requiredScopesForToolCall('quick_add_task', { text: 'Buy milk' }), ['read:objects', 'read:tasks', 'write:objects', 'write:tasks'])
+  assert.deepEqual(requiredScopesForToolCall('create_tasks', { tasks: [] }), ['read:objects', 'read:tasks', 'write:objects', 'write:tasks'])
+  assert.deepEqual(requiredScopesForToolCall('append_to_daily_note', { text: 'Log' }), ['read:objects', 'read:content', 'write:content'])
+  assert.deepEqual(requiredScopesForToolCall('update_object', { id: 'o1', text: 'Updated body' }), ['read:objects', 'read:content', 'write:content'])
+  assert.deepEqual(requiredScopesForToolCall('update_object', { id: 'o1', text: 'Preview', dry_run: true }), ['read:objects', 'read:content'])
+  assert.deepEqual(requiredScopesForToolCall('update_object', { id: 'o1', content: 'Legacy alias' }), ['read:objects', 'read:content', 'write:content'])
+})
+
+test('remote HTTP enforces scopes for all 9 new tools and update_object.text, forwards 429 Retry-After, serves root PRM fallback, enforces toolsets/read-only, and isolates plans across OAuth clients', async () => {
+  const fake = createFakeIssuerAndAuroraApi()
+  const resourceUrl = 'https://mcp.aurora.ink/mcp'
+
+  fake.tokens.set('oauth_ro_newtools', {
+    resource: resourceUrl,
+    exchangedToken: 'aur_mcp_client_ro_newtools',
+    exchangeScopes: 'read:objects',
+    expiresIn: 120,
+    clientId: 'client-ro',
+    grants: [grantA(['read:objects'])],
+  })
+  fake.tokens.set('oauth_rate_limited', {
+    resource: resourceUrl,
+    exchangedToken: 'aur_mcp_client_rl',
+    exchangeScopes: 'read:objects',
+    expiresIn: 120,
+    rateLimitRetryAfter: '45',
+    grants: [grantA(['read:objects'])],
+  })
+  // Two distinct OAuth clients sharing the EXACT SAME grantId on workspace-a.
+  fake.tokens.set('oauth_client_1_shared_grant', {
+    resource: resourceUrl,
+    exchangedToken: 'aur_mcp_client_shared_1',
+    exchangeScopes: 'read:objects write:objects',
+    expiresIn: 120,
+    clientId: 'oauth-client-alpha',
+    grants: [grantA(['read:objects', 'write:objects'], { grantId: 'grant-shared-same' })],
+  })
+  fake.tokens.set('oauth_client_2_shared_grant', {
+    resource: resourceUrl,
+    exchangedToken: 'aur_mcp_client_shared_2',
+    exchangeScopes: 'read:objects write:objects',
+    expiresIn: 120,
+    clientId: 'oauth-client-beta',
+    grants: [grantA(['read:objects', 'write:objects'], { grantId: 'grant-shared-same' })],
+  })
+
+  // 1. resolveRemoteHttpConfig validates AURORA_MCP_TOOLSETS and AURORA_MCP_READ_ONLY.
+  const baseValid = {
+    AURORA_MCP_HTTP_ENABLED: 'true',
+    AURORA_API_URL: 'https://api.aurora.ink',
+    AURORA_MCP_RESOURCE_URL: resourceUrl,
+    AURORA_MCP_OAUTH_RESOURCE_SERVER_ID: RS_ID,
+    AURORA_MCP_OAUTH_RESOURCE_SERVER_SECRET: RS_SECRET,
+  }
+  const parsedFiltered = resolveRemoteHttpConfig({
+    ...baseValid,
+    AURORA_MCP_TOOLSETS: 'core,knowledge',
+    AURORA_MCP_READ_ONLY: 'true',
+  })
+  assert.equal(parsedFiltered.toolSelection.readOnly, true)
+  assert.deepEqual([...parsedFiltered.toolSelection.toolsets].sort(), ['core', 'knowledge'])
+  assert.throws(
+    () => resolveRemoteHttpConfig({ ...baseValid, AURORA_MCP_TOOLSETS: 'unknown_toolset' }),
+    RemoteHttpConfigError,
+  )
+
+  const handler = createRemoteMcpHttpHandler(
+    {
+      apiUrl: 'https://api.aurora.ink',
+      resourceUrl,
+      resourceServerId: RS_ID,
+      resourceServerSecret: RS_SECRET,
+    },
+    { fetchImpl: fake.handleFetch },
+  )
+
+  const prefixedHandler = createRemoteMcpHttpHandler(
+    {
+      apiUrl: 'https://api.aurora.ink',
+      resourceUrl: 'https://mcp.aurora.ink/custom/mcp',
+      resourceServerId: RS_ID,
+      resourceServerSecret: RS_SECRET,
+    },
+    { fetchImpl: fake.handleFetch },
+  )
+
+  const filteredHandler = createRemoteMcpHttpHandler(
+    {
+      apiUrl: 'https://api.aurora.ink',
+      resourceUrl,
+      resourceServerId: RS_ID,
+      resourceServerSecret: RS_SECRET,
+      toolSelection: resolveToolSelection({ AURORA_MCP_TOOLSETS: 'core,knowledge', AURORA_MCP_READ_ONLY: 'true' }),
+    },
+    { fetchImpl: fake.handleFetch },
+  )
+
+  const roClient = new Client(
+    { name: 'ro-newtools-client', version: '1.0.0' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  )
+  const sharedClient1 = new Client(
+    { name: 'shared-client-1', version: '1.0.0' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  )
+  const sharedClient2 = new Client(
+    { name: 'shared-client-2', version: '1.0.0' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  )
+  const filteredClient = new Client(
+    { name: 'filtered-http-client', version: '1.0.0' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  )
+
+  clearCustomDatabasePlansForTests()
+
+  try {
+    // 2. Root /.well-known/oauth-protected-resource fallback works when resource pathname is /mcp.
+    const rootPrm = await handler.fetch(new Request('https://mcp.aurora.ink/.well-known/oauth-protected-resource', {
+      method: 'GET',
+      headers: { host: 'mcp.aurora.ink' },
+    }))
+    assert.equal(rootPrm.status, 200)
+    const rootPrmBody = await rootPrm.json() as { resource?: string; authorization_servers?: string[] }
+    assert.equal(rootPrmBody.resource, resourceUrl)
+    assert.deepEqual(rootPrmBody.authorization_servers, ['https://api.aurora.ink'])
+
+    // Root fallback is NOT served for prefixed /custom/mcp resources.
+    const prefixedRootPrm = await prefixedHandler.fetch(
+      new Request('https://mcp.aurora.ink/.well-known/oauth-protected-resource', {
+        method: 'GET',
+        headers: { host: 'mcp.aurora.ink' },
+      }),
+    )
+    assert.equal(prefixedRootPrm.status, 404)
+
+    // 3. Exchange HTTP 429 + Retry-After is preserved (not converted to 500).
+    const rlRes = await handler.fetch(new Request(resourceUrl, {
+      method: 'POST',
+      headers: {
+        host: 'mcp.aurora.ink',
+        authorization: 'Bearer oauth_rate_limited',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    }))
+    assert.equal(rlRes.status, 429)
+    assert.equal(rlRes.headers.get('retry-after'), '45')
+    assert.equal(rlRes.headers.get('cache-control'), 'no-store')
+
+    // 4. Scope enforcement on read:objects-only token for new tools & update_object.text.
+    await roClient.connect(new StreamableHTTPClientTransport(new URL(resourceUrl), {
+      authProvider: { token: async () => 'oauth_ro_newtools' },
+      fetch: withHostFetch((req) => handler.fetch(req), 'mcp.aurora.ink'),
+    }))
+    const scopeCases: Array<[string, Record<string, unknown>, string]> = [
+      ['wiki_reindex', { workspace_id: 'workspace-a' }, 'read:objects write:objects'],
+      ['list_backlinks', { workspace_id: 'workspace-a', id: 'obj-a-1' }, 'read:objects read:content'],
+      ['list_comments', { workspace_id: 'workspace-a', id: 'obj-a-1' }, 'read:objects read:content'],
+      ['list_saved_views', { workspace_id: 'workspace-a' }, 'read:objects read:content'],
+      ['run_saved_view', { workspace_id: 'workspace-a', view_id: 'v1' }, 'read:objects read:content'],
+      ['quick_add_task', { workspace_id: 'workspace-a', text: 'Ship it' }, 'read:objects write:objects read:tasks write:tasks'],
+      ['create_tasks', { workspace_id: 'workspace-a', tasks: [{ title: 'T1' }] }, 'read:objects write:objects read:tasks write:tasks'],
+      ['append_to_daily_note', { workspace_id: 'workspace-a', text: 'Note' }, 'read:objects read:content write:content'],
+      ['update_object', { workspace_id: 'workspace-a', id: 'obj-a-1', text: 'New text body' }, 'read:objects read:content write:content'],
+    ]
+    for (const [toolName, args, expectedScope] of scopeCases) {
+      await assert.rejects(
+        () => roClient.callTool({ name: toolName, arguments: args }),
+        (error: unknown) => {
+          assert.ok(error instanceof InsufficientScopeError, `Expected InsufficientScopeError for ${toolName}`)
+          assert.equal(error.requiredScope, expectedScope, `Scope mismatch for ${toolName}`)
+          return true
+        },
+      )
+    }
+
+    // 5. Cross-client custom-database plan isolation for two OAuth clients sharing ONE grantId.
+    await Promise.all([
+      sharedClient1.connect(new StreamableHTTPClientTransport(new URL(resourceUrl), {
+        authProvider: { token: async () => 'oauth_client_1_shared_grant' },
+        fetch: withHostFetch((req) => handler.fetch(req), 'mcp.aurora.ink'),
+      })),
+      sharedClient2.connect(new StreamableHTTPClientTransport(new URL(resourceUrl), {
+        authProvider: { token: async () => 'oauth_client_2_shared_grant' },
+        fetch: withHostFetch((req) => handler.fetch(req), 'mcp.aurora.ink'),
+      })),
+    ])
+    const sharedPlanRes = await sharedClient1.callTool({
+      name: 'plan_custom_database',
+      arguments: { workspace_id: 'workspace-a', recipe_id: 'contacts' },
+    })
+    assert.equal(sharedPlanRes.isError, false)
+    const sharedPlan = (sharedPlanRes.structuredContent as { plan?: { planId: string; planHash: string } }).plan
+    assert.ok(sharedPlan?.planId && sharedPlan?.planHash)
+
+    const crossClientApply = await sharedClient2.callTool({
+      name: 'apply_custom_database_plan',
+      arguments: { workspace_id: 'workspace-a', plan_id: sharedPlan.planId, plan_hash: sharedPlan.planHash },
+    })
+    assert.equal(crossClientApply.isError, true)
+    assert.equal((crossClientApply.structuredContent as { code?: string }).code, 'invalid_input')
+
+    // 6. AURORA_MCP_TOOLSETS + AURORA_MCP_READ_ONLY enforced over HTTP tools/list and tools/call.
+    await filteredClient.connect(new StreamableHTTPClientTransport(new URL(resourceUrl), {
+      authProvider: { token: async () => 'oauth_client_1_shared_grant' },
+      fetch: withHostFetch((req) => filteredHandler.fetch(req), 'mcp.aurora.ink'),
+    }))
+    const listed = await filteredClient.listTools()
+    const listedNames = listed.tools.map((t) => t.name)
+    assert.ok(listedNames.includes('list_objects'))
+    assert.ok(listedNames.includes('wiki_health'))
+    assert.ok(listedNames.includes('list_backlinks'))
+    assert.equal(listedNames.includes('create_object'), false)
+    assert.equal(listedNames.includes('wiki_reindex'), false)
+    assert.equal(listedNames.includes('list_tasks'), false)
+    assert.equal(listedNames.includes('analyze_obsidian_vault'), false)
+
+    const blockedWrite = await filteredClient.callTool({
+      name: 'create_object',
+      arguments: { workspace_id: 'workspace-a', type: 'page', title: 'Blocked' },
+    })
+    assert.equal(blockedWrite.isError, true)
+    assert.equal((blockedWrite.structuredContent as { code?: string }).code, 'permission_denied')
+  } finally {
+    await roClient.close().catch(() => undefined)
+    await sharedClient1.close().catch(() => undefined)
+    await sharedClient2.close().catch(() => undefined)
+    await filteredClient.close().catch(() => undefined)
+    await handler.close()
+    await prefixedHandler.close()
+    await filteredHandler.close()
+    clearCustomDatabasePlansForTests()
   }
 })

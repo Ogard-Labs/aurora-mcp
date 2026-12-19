@@ -215,7 +215,10 @@ export function createRemoteMcpHttpHandler(
       if (!connectionContext) {
         throw new Error('Missing authenticated Aurora connection context')
       }
-      return createAuroraMcpServer(connectionContext, { remoteHttp: true })
+      return createAuroraMcpServer(connectionContext, {
+        remoteHttp: true,
+        toolSelection: config.toolSelection,
+      })
     },
     {
       legacy: 'stateless',
@@ -243,7 +246,11 @@ export function createRemoteMcpHttpHandler(
     const method = request.method.toUpperCase()
 
     // 1. RFC 9728 Protected Resource Metadata (Resource Server only)
-    if (pathname === config.resourceMetadataPath) {
+    // Serve canonical path-inserted PRM plus root fallback when resource pathname is `/mcp`.
+    const isProtectedResourceMetadataPath =
+      pathname === config.resourceMetadataPath
+      || (config.resourceUrl.pathname === '/mcp' && pathname === '/.well-known/oauth-protected-resource')
+    if (isProtectedResourceMetadataPath) {
       if (method === 'OPTIONS') {
         if (allowedOrigin !== null) {
           return corsPreflightResponse(allowedOrigin, 'GET, HEAD, OPTIONS', 'MCP-Protocol-Version')
@@ -364,8 +371,9 @@ export function createRemoteMcpHttpHandler(
         workspaces: [auth.value.grant],
       }
 
+      const planPrincipalKey = `${auth.value.authInfo.clientId}:${auth.value.grant.grantId}`
       const response = await runWithIsolatedAuroraClient(auth.value.client, () =>
-        runWithCustomDatabasePlanIsolation(auth.value.grant.grantId, () =>
+        runWithCustomDatabasePlanIsolation(planPrincipalKey, () =>
           requestContextStorage.run(connectionContext, () =>
             mcpHandler.fetch(request, {
               authInfo: auth.value.authInfo,

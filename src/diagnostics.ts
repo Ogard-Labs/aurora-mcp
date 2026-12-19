@@ -51,7 +51,13 @@ type DiagnosticStore = {
 const diagnosticStorage = new AsyncLocalStorage<DiagnosticStore>()
 
 const SENSITIVE_KEY_PATTERN =
-  /^(?:authorization|token|access_?token|refresh_?token|api_?token|api_?key|password|secret|email|mail|cookie|set-cookie|body|rawbody|content|content_json|plaintext|snippet|title|description|query|filter|q|upstreammessage|value_text|value_ref|value_num|value_date|value_bool)$/i
+  /^(?:authorization|token|access_?token|refresh_?token|id_?token|api_?token|api_?key|password|secret|client_?secret|resource_?server_?secret|code_?verifier|code_?challenge|authorization_?code|state|email|mail|cookie|set-cookie|body|rawbody|content|content_json|plaintext|snippet|title|description|query|filter|q|upstreammessage|value_text|value_ref|value_num|value_date|value_bool)$/i
+
+const AURORA_SECRET_TOKEN_PATTERN =
+  /\b(?:aur_mcp_(?:client_|rs_)?|aur_oauth_(?:mcp_|rt_|code_|req_))[A-Za-z0-9._-]+/gi
+
+const AURORA_SECRET_SEGMENT_PATTERN =
+  /\b(?:aur_mcp_(?:client_|rs_)?|aur_oauth_(?:mcp_|rt_|code_|req_))/i
 
 const MAX_DIAGNOSTIC_STRING_LENGTH = 240
 
@@ -82,10 +88,10 @@ export function redactSensitiveText(input: string): string {
     .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1')
     .replace(/(^|[\s=:"'(])(\/[A-Za-z0-9._~/%-]+)\?[^\s#"')]*/g, '$1$2')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
-    .replace(/\baur_mcp_(?:client_)?[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(AURORA_SECRET_TOKEN_PATTERN, '[REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
     .replace(
-      /\b(authorization|access[_-]?token|refresh[_-]?token|api[_-]?token|api[_-]?key|token|password|secret|cookie|set-cookie)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      /\b(authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?token|api[_-]?key|token|password|secret|client[_-]?secret|resource[_-]?server[_-]?secret|code[_-]?verifier|code[_-]?challenge|authorization[_-]?code|state|cookie|set-cookie)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1$2[REDACTED]',
     )
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
@@ -94,7 +100,7 @@ export function redactSensitiveText(input: string): string {
 
 function containsSensitiveSegment(segment: string): boolean {
   return (
-    /\baur_mcp_(?:client_)?/i.test(segment)
+    AURORA_SECRET_SEGMENT_PATTERN.test(segment)
     || /\b(Bearer|Basic)\s+/i.test(segment)
     || /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(segment)
     || /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(segment)

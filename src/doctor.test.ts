@@ -402,3 +402,38 @@ test('doctor fails clearly when AURORA_API_URL is unreachable', async () => {
     resetAuroraClientForTests()
   }
 })
+
+test('doctor gives clear guidance without echoing token when an aur_oauth_* or aur_mcp_rs_* token is passed to stdio', () => {
+  for (const oauthToken of [
+    'aur_oauth_mcp_synth_access_token_123',
+    'aur_oauth_rt_synth_refresh_token_456',
+    'aur_oauth_code_synth_code_789',
+    'aur_oauth_req_synth_req_012',
+  ]) {
+    const report = checkDoctorConfig({
+      AURORA_API_URL: 'https://api.example.invalid',
+      AURORA_API_TOKEN: oauthToken,
+    })
+    assert.equal(report.ok, false)
+    assert.equal(report.credentialMode, 'unknown')
+    assert.ok(
+      report.checks.some((check) => check.code === 'oauth_token_not_supported_in_stdio'),
+      `expected oauth_token_not_supported_in_stdio for ${oauthToken}`,
+    )
+    const rendered = formatDoctorReport(report)
+    assert.equal(rendered.includes(oauthToken), false, `doctor output must not echo ${oauthToken}`)
+    assert.match(rendered, /aur_mcp_client_/)
+    assert.match(rendered, /remote Streamable HTTP/i)
+  }
+
+  const rsSecret = 'aur_mcp_rs_synth_secret_999'
+  const rsReport = checkDoctorConfig({
+    AURORA_API_URL: 'https://api.example.invalid',
+    AURORA_API_TOKEN: rsSecret,
+  })
+  assert.equal(rsReport.ok, false)
+  assert.ok(rsReport.checks.some((check) => check.code === 'resource_server_secret_not_supported_in_stdio'))
+  const rsRendered = formatDoctorReport(rsReport)
+  assert.equal(rsRendered.includes(rsSecret), false)
+  assert.match(rsRendered, /AURORA_MCP_OAUTH_RESOURCE_SERVER_SECRET/)
+})

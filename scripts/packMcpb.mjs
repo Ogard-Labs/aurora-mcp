@@ -23,7 +23,7 @@ try {
     stdio: 'inherit',
     env: { ...process.env, NODE_ENV: 'production' },
   })
-  execFileSync(process.execPath, ['--input-type=module', '-e', "await import('./dist/server.js')"], { cwd: staging })
+  execFileSync(process.execPath, ['--input-type=module', '-e', "await import('./dist/server.js'); await import('./dist/http.js')"], { cwd: staging })
   await rm(output, { force: true })
   execFileSync('zip', ['-r', '-q', output, 'manifest.json', 'package.json', 'LICENSE', 'NOTICE', 'dist', 'node_modules'], {
     cwd: staging,

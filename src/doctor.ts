@@ -279,7 +279,25 @@ export function checkDoctorConfig(env: NodeJS.ProcessEnv): DoctorReport {
   }
 
   if (token) {
-    if (token.startsWith('aur_mcp_client_')) {
+    if (/^aur_oauth_/i.test(token)) {
+      credentialMode = 'unknown'
+      checks.push({
+        id: 'config',
+        status: 'fail',
+        code: 'oauth_token_not_supported_in_stdio',
+        summary: 'AURORA_API_TOKEN appears to be a remote OAuth token, which cannot be used with local stdio mode.',
+        fix: 'OAuth tokens are for remote Streamable HTTP MCP clients. For local stdio, create an aur_mcp_client_ credential in Settings → Workspace → MCP Access.',
+      })
+    } else if (token.startsWith('aur_mcp_rs_')) {
+      credentialMode = 'unknown'
+      checks.push({
+        id: 'config',
+        status: 'fail',
+        code: 'resource_server_secret_not_supported_in_stdio',
+        summary: 'AURORA_API_TOKEN appears to be a remote HTTP resource-server secret, not a stdio client credential.',
+        fix: 'For local stdio, create an aur_mcp_client_ credential in Settings → Workspace → MCP Access. Resource-server secrets belong in AURORA_MCP_OAUTH_RESOURCE_SERVER_SECRET for remote HTTP.',
+      })
+    } else if (token.startsWith('aur_mcp_client_')) {
       credentialMode = 'client'
       if (workspaceId) {
         checks.push({
