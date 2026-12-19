@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { executeToolCall } from './tools.js'
+import { executeToolCall, formatToolResult } from './tools.js'
 import { getAuroraClient, resetAuroraClientForTests } from './auroraClient.js'
 import { matchesTaskFilters, toTaskRow, type TaskRow } from './taskQueries.js'
 import { withTaskStatusAliases, type TaskStatusDefinition } from './taskStatuses.js'
@@ -187,6 +187,13 @@ test('list_tasks pages with a stable cursor tied to its query', async () => {
     const first = await listTasks({ limit: 2, sort: 'priority' })
     assert.deepEqual(ids(first), ['task-overdue', 'task-future'])
     assert.ok(first.next_cursor)
+    const decoded = JSON.parse(Buffer.from(first.next_cursor, 'base64url').toString('utf8')) as Record<string, unknown>
+    assert.equal(decoded['v'], 1)
+    assert.equal(decoded['p'], 2)
+    assert.equal(decoded['o'], 2)
+    assert.equal(decoded['s'], 'priority')
+    assert.equal(typeof decoded['u'], 'string')
+    assert.match(formatToolResult(first as never), /… 2 more \(use cursor /)
     const second = await listTasks({ limit: 2, sort: 'priority', cursor: first.next_cursor })
     assert.deepEqual(ids(second), ['task-nodue', 'task-secret'])
     assert.equal(second.next_cursor, null)

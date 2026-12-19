@@ -618,3 +618,209 @@ test('list_saved_views and run_saved_view evaluate filters, relative dates, sort
     assert.deepEqual(colRun.rows.map((r) => r.id), ['row-001'])
   })
 })
+
+test('list_backlinks uses server-paginated endpoint across >50 custom/project/relation items, stays stable when target is edited, and hides encrypted snippets', async () => {
+  const allItems = [
+    {
+      sourceId: 'custom-spec-1',
+      title: 'API Spec',
+      objectType: 'custom:spec',
+      updatedAt: '2026-07-01T00:02:00.000Z',
+      snippet: 'References Target RFC in section 2.',
+      encrypted: false,
+      deepLink: '/object/custom-spec-1',
+      kind: 'link' as const,
+    },
+    {
+      sourceId: 'proj-1',
+      title: 'Q3 Rollout',
+      objectType: 'project',
+      updatedAt: '2026-07-01T00:01:59.000Z',
+      snippet: null,
+      encrypted: false,
+      deepLink: '/object/proj-1',
+      kind: 'relation' as const,
+    },
+    {
+      sourceId: 'enc-source-1',
+      title: '__e2ee__{"ct":"secret-source-title"}',
+      objectType: 'page',
+      updatedAt: '2026-07-01T00:01:58.000Z',
+      snippet: 'ciphertext-must-never-leak',
+      encrypted: true,
+      deepLink: '/object/enc-source-1',
+      kind: 'link' as const,
+    },
+    ...Array.from({ length: 53 }, (_, i) => ({
+      sourceId: `src-${String(i + 1).padStart(3, '0')}`,
+      title: `Linking Note ${i + 1}`,
+      objectType: i % 2 === 0 ? 'page' : 'database-row:db-1',
+      updatedAt: new Date(Date.UTC(2026, 6, 1, 0, 1, 55 - i)).toISOString(),
+      snippet: `Backlink snippet ${i + 1}`,
+      encrypted: false,
+      deepLink: `/object/src-${String(i + 1).padStart(3, '0')}`,
+      kind: 'link' as const,
+    })),
+  ]
+
+  let targetUpdatedAt = '2026-07-01T00:01:00.000Z'
+  const queriesSeen: Array<{ limit: number; offset: number; updatedBefore: string | null }> = []
+
+  await withServer((_req, res, url) => {
+    if (url.pathname === '/api/mcp/workspaces/workspace-1/objects/target-1/backlinks') {
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      assert.ok(limit >= 1 && limit <= 50)
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      const updatedBefore = url.searchParams.get('updatedBefore')
+      queriesSeen.push({ limit, offset, updatedBefore })
+      const eligible = updatedBefore
+        ? allItems.filter((item) => Date.parse(item.updatedAt) <= Date.parse(updatedBefore))
+        : allItems
+      const slice = eligible.slice(offset, offset + limit)
+      res.end(JSON.stringify({
+        target: { id: 'target-1', title: 'Target RFC', objectType: 'page', updatedAt: targetUpdatedAt },
+        availability: 'available',
+        limit,
+        offset,
+        total: eligible.length,
+        hasMore: offset + slice.length < eligible.length,
+        items: slice,
+      }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'not found' }))
+  }, async () => {
+    const collected: string[] = []
+    let cursor: string | undefined
+    let pages = 0
+
+    while (true) {
+      const res = await executeToolCall(
+        'list_backlinks',
+        { id: 'target-1', limit: 20, ...(cursor ? { cursor } : {}) },
+        'workspace-1',
+      )
+      assert.equal(res.type, 'backlinks')
+      if (res.type !== 'backlinks') return
+      pages += 1
+      collected.push(...res.backlinks.map((item) => item.source_id))
+      if (pages === 1) {
+        assert.equal(res.total, 56)
+        assert.equal(res.backlinks[0]?.object_type, 'custom:spec')
+        assert.equal(res.backlinks[0]?.kind, 'link')
+        assert.equal(res.backlinks[1]?.object_type, 'project')
+        assert.equal(res.backlinks[1]?.kind, 'relation')
+        assert.equal(res.backlinks[2]?.encrypted, true)
+        assert.equal(res.backlinks[2]?.title, null)
+        assert.equal(res.backlinks[2]?.snippet, null)
+        assert.doesNotMatch(JSON.stringify(res), /secret-source-title|ciphertext-must-never-leak/)
+        // Edit the target object between page 1 and page 2; MUST NOT wipe page 2.
+        targetUpdatedAt = '2026-07-02T12:00:00.000Z'
+      }
+      if (!res.next_cursor) break
+      cursor = res.next_cursor
+    }
+
+    assert.equal(pages, 3)
+    assert.equal(collected.length, 56)
+    assert.equal(new Set(collected).size, 56)
+    assert.deepEqual(queriesSeen.map((q) => q.offset), [0, 20, 40])
+    assert.equal(queriesSeen[1]?.updatedBefore, '2026-07-01T00:02:00.000Z')
+  })
+})
+
+test('list_backlinks 404 fallback stays stable when target is edited between pages and surfaces non-403 content errors', async () => {
+  const backlinkRels = Array.from({ length: 30 }, (_, i) => ({
+    type: 'backlink',
+    objectId: `fb-${String(i + 1).padStart(3, '0')}`,
+    title: `Fallback ${i + 1}`,
+  }))
+  let targetUpdatedAt = '2026-07-01T00:00:10.000Z'
+  let contentStatus = 200
+
+  await withServer((_req, res, url) => {
+    if (url.pathname === '/api/mcp/workspaces/workspace-1/objects/target-fb/backlinks') {
+      res.statusCode = 404
+      res.end(JSON.stringify({ error: 'Not found' }))
+      return
+    }
+    if (url.pathname === '/api/knowledge/workspaces/workspace-1/objects/target-fb') {
+      res.end(JSON.stringify({
+        workspaceId: 'workspace-1',
+        query: null,
+        limit: 1,
+        items: [{
+          sourceId: 'object:target-fb',
+          workspaceId: 'workspace-1',
+          objectId: 'target-fb',
+          kind: 'object',
+          title: 'Target Fallback',
+          objectType: 'page',
+          icon: null,
+          breadcrumb: [],
+          deepLink: '/object/target-fb',
+          snippet: null,
+          plainText: null,
+          blockId: null,
+          updatedAt: targetUpdatedAt,
+          score: null,
+          matchedFields: ['title'],
+          availability: 'available',
+          relationships: backlinkRels,
+        }],
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/objects/records') {
+      res.end(JSON.stringify({
+        items: backlinkRels.map((rel, i) => ({
+          id: rel.objectId,
+          workspace_id: 'workspace-1',
+          type: 'page',
+          title: rel.title,
+          icon: null,
+          parent_id: null,
+          is_deleted: false,
+          is_template: false,
+          created_at: '2026-07-01T00:00:00.000Z',
+          updated_at: new Date(Date.UTC(2026, 6, 1, 0, 0, i + 1)).toISOString(),
+        })),
+        page: 1,
+        perPage: 50,
+        totalPages: 1,
+        totalItems: backlinkRels.length,
+      }))
+      return
+    }
+    if (url.pathname === '/api/collections/content/records') {
+      res.statusCode = contentStatus
+      res.end(JSON.stringify(contentStatus === 200
+        ? { items: [], page: 1, perPage: 50, totalPages: 1, totalItems: 0 }
+        : { error: 'upstream failure' }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'not found' }))
+  }, async () => {
+    const page1 = await executeToolCall('list_backlinks', { id: 'target-fb', limit: 15 }, 'workspace-1')
+    assert.equal(page1.type, 'backlinks')
+    if (page1.type !== 'backlinks') return
+    assert.equal(page1.backlinks.length, 15)
+    assert.ok(page1.next_cursor)
+
+    // Edit target object between page 1 and page 2: fallback uses per-source updatedAt, so page 2 stays full.
+    targetUpdatedAt = '2026-07-02T12:00:00.000Z'
+    const page2 = await executeToolCall('list_backlinks', { id: 'target-fb', limit: 15, cursor: page1.next_cursor }, 'workspace-1')
+    assert.equal(page2.type, 'backlinks')
+    if (page2.type !== 'backlinks') return
+    assert.equal(page2.backlinks.length, 15)
+    assert.equal(page2.next_cursor, null)
+
+    // Non-403 error from listContentRecords must NOT be swallowed silently.
+    contentStatus = 500
+    const failed = await executeToolCall('list_backlinks', { id: 'target-fb', limit: 15 }, 'workspace-1')
+    assert.equal(failed.type, 'error')
+    if (failed.type === 'error') assert.equal(failed.code, 'server_error')
+  })
+})

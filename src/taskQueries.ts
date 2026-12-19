@@ -10,8 +10,8 @@
  * - Dates compare by their `YYYY-MM-DD` part; a due time does not move a task
  *   to another day.
  */
-import { createHash } from 'node:crypto'
 import type { AuroraPlanningTask, AuroraTaskList, AuroraWorkspaceMember } from './auroraClient.js'
+import { decodePageCursor, encodePageCursor, queryFingerprint } from './pagination.js'
 import {
   isCompletedTaskStatus,
   isEncryptedMetadataValue,
@@ -218,22 +218,32 @@ export function sortTaskRows(rows: TaskRow[], sort: TaskSort): TaskRow[] {
 }
 
 /** A fingerprint of a query's filters and sort, so a cursor is used only with the query that made it. */
-export function taskQueryFingerprint(query: Record<string, unknown>): string {
-  const keys = Object.keys(query).filter((key) => key !== 'cursor' && key !== 'limit' && query[key] !== undefined).sort()
-  return createHash('sha256').update(JSON.stringify(keys.map((key) => [key, query[key]]))).digest('hex').slice(0, 16)
+export function taskQueryFingerprint(query: Record<string, unknown>, workspaceId = ''): string {
+  return queryFingerprint('list_tasks', workspaceId, query)
 }
 
-export function encodeTaskCursor(offset: number, fingerprint: string): string {
-  return Buffer.from(JSON.stringify({ o: offset, q: fingerprint })).toString('base64url')
+export function encodeTaskCursor(
+  offset: number,
+  fingerprint: string,
+  sort: TaskSort = 'due_date',
+  snapshotUpdatedAt: string | null = null,
+  page = 2,
+): string {
+  return encodePageCursor({
+    q: fingerprint,
+    p: page,
+    o: offset,
+    s: sort,
+    u: snapshotUpdatedAt,
+  })
 }
 
 /** The offset a cursor names, or null when it is malformed or made by another query. */
-export function decodeTaskCursor(cursor: string, fingerprint: string): number | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { o?: unknown; q?: unknown }
-    if (parsed.q !== fingerprint || !Number.isInteger(parsed.o) || (parsed.o as number) < 0) return null
-    return parsed.o as number
-  } catch {
-    return null
-  }
+export function decodeTaskCursor(
+  cursor: string,
+  fingerprint: string,
+  sort: TaskSort = 'due_date',
+): number | null {
+  const decoded = decodePageCursor(cursor, fingerprint, sort)
+  return decoded ? decoded.o : null
 }

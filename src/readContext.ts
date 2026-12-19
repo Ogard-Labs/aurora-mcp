@@ -35,6 +35,8 @@ export type McpBacklinkItem = {
   title: string | null
   snippet: string | null
   deep_link: string
+  object_type?: string
+  kind?: 'link' | 'relation'
   encrypted?: boolean
 }
 

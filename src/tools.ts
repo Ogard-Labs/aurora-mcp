@@ -35,6 +35,7 @@ import {
   getWorkspaceKnowledgeHealthServer,
   reindexWorkspaceKnowledgeServer,
   getWorkspaceKnowledgeObjectServer,
+  listObjectBacklinksServer,
   listWorkspaceRecentKnowledgeServer,
   listWorkspaceRelatedKnowledgeServer,
   listPlanningTasks,
@@ -43,7 +44,8 @@ import {
   getAuthenticatedUserId,
   createPlanningTimeBlock,
   readCanvasContent,
-  searchWorkspaceKnowledgeServer,
+  searchWorkspaceKnowledgePageServer,
+  searchWorkspaceObjectsServer,
   listAuroraObjectTypes,
   createAuroraObjectType,
   updateAuroraObjectType,
@@ -53,6 +55,7 @@ import {
   getAuroraImportCapabilities,
 } from './auroraClient.js'
 import type {
+  AuroraContentLookupEntry,
   AuroraObjectRecord,
   AuroraPropertyRecord,
   AuroraWorkspaceMember,
@@ -67,9 +70,11 @@ import {
   MAX_GET_OBJECT_MAX_CHARS,
   MAX_GET_OBJECT_OFFSET,
   decodePageCursor,
+  encodePageCursor,
   extractSectionFromDoc,
   formatCursorFooter,
   formatTruncationFooter,
+  maxIsoTimestamp,
   paginateSnapshotItems,
   parseGetObjectFields,
   queryFingerprint,
@@ -117,12 +122,9 @@ import {
 } from './taskStatuses.js'
 import { advanceRecurrenceChain, nextRecurrenceDue, recurrenceSuccessorId, liveRecurrenceSuccessor } from './taskRecurrence.js'
 import {
-  decodeTaskCursor,
-  encodeTaskCursor,
   matchesTaskFilters,
   readRecurrenceMarker,
   sortTaskRows,
-  taskQueryFingerprint,
   toTaskRow,
   type TaskFilters,
   type TaskRow,
@@ -151,7 +153,7 @@ import {
   buildCanvasContent,
   buildPresentationContent,
 } from './visualAuthoring.js'
-import { ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
+import { AuroraApiError, ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
 import { emitDiagnosticLog } from './diagnostics.js'
 import { markdownToTipTapDoc, readContentFormat, tipTapDocToMarkdown, type ContentFormat } from './markdown.js'
 import {
@@ -352,6 +354,7 @@ export type ToolResult =
       next_cursor: string | null
       /** Matching tasks across all pages. */
       total: number
+      remaining?: number
       note?: string
     }
   | {
@@ -668,7 +671,7 @@ async function runEditSteps(id: string, workspaceId: string, steps: Array<{ fiel
 async function readConsistently(
   id: string,
   workspaceId: string,
-  options: { content: boolean; properties?: boolean },
+  options: { content: boolean; properties?: boolean; format?: ContentFormat },
 ): Promise<
   | { obj: AuroraObjectRecord; properties: AuroraPropertyRecord[]; content: FullContentReadResult | null; revision: string }
   | 'not_found'
@@ -682,7 +685,7 @@ async function readConsistently(
     return { obj, properties: [], content: null, revision: obj.updated_at }
   }
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const content = options.content ? await getFullContent(id, workspaceId) : null
+    const content = options.content ? await getFullContent(id, workspaceId, { format: options.format }) : null
     const properties = includeProperties ? await listProperties([id], workspaceId) : []
     const again = await getObject(id, workspaceId)
     if (!again) return 'not_found'
@@ -1200,12 +1203,64 @@ async function executeToolCallUnsafe(
         const typeFilter = input['type'] ? String(input['type']) : undefined
         const limit = readBoundedInteger(input, 'limit', { defaultValue: 10, min: 1, max: 50 })
         if (!limit.ok) return invalidInput(limit.message)
+        if (isHiddenSystemObjectType(typeFilter)) return invalidInput(`${typeFilter} objects are internal to Aurora and cannot be searched`)
         const fingerprint = queryFingerprint(name, workspaceId, { query, type: typeFilter ?? null })
         const cursorCheck = readOptionalCursor(input, fingerprint, 'relevance')
         if (!cursorCheck.ok) return cursorCheck.error
-        const sources = await searchWorkspaceKnowledgeServer(workspaceId, query, 50)
+
+        const offset = cursorCheck.cursor?.o ?? 0
+        const pageNumber = cursorCheck.cursor?.p ?? 1
+        const updatedBefore = cursorCheck.cursor?.u ?? null
+
+        try {
+          const searchPage = await searchWorkspaceObjectsServer(workspaceId, query, {
+            limit: limit.value,
+            offset,
+            type: typeFilter,
+            updatedBefore,
+          })
+          const snapshotUpdatedAt = cursorCheck.cursor
+            ? cursorCheck.cursor.u
+            : maxIsoTimestamp([
+                (options.now ? options.now() : new Date()).toISOString(),
+                ...searchPage.items.map((item) => item.updatedAt),
+              ])
+          const nextOffset = offset + searchPage.rawCount
+          const remaining = Math.max(0, searchPage.total - nextOffset)
+          const hasMore = searchPage.hasMore && searchPage.rawCount > 0
+          const nextCursor = hasMore
+            ? encodePageCursor({
+                q: fingerprint,
+                p: pageNumber + 1,
+                o: nextOffset,
+                s: 'relevance',
+                u: snapshotUpdatedAt,
+              })
+            : null
+          return {
+            type: 'objects',
+            objects: searchPage.items.map((item) => ({
+              id: item.id,
+              title: item.title,
+              type: item.objectType,
+              icon: item.icon,
+            })),
+            next_cursor: nextCursor,
+            ...(remaining > 0 ? { remaining } : {}),
+          }
+        } catch (error) {
+          if (!(error instanceof AuroraApiError && error.status === 404)) throw error
+        }
+
+        // Clean 404 fallback for older AuroraCloud servers without /api/mcp/workspaces/:workspaceId/objects/search.
+        const fallback = await searchWorkspaceKnowledgePageServer(workspaceId, query, {
+          limit: limit.value,
+          offset,
+          type: typeFilter,
+          updatedBefore,
+        })
         const deduped = [...new Map(
-          sources
+          fallback.items
             .filter((source) => !isHiddenSystemObjectType(source.objectType))
             .filter((source) => !typeFilter || source.objectType === typeFilter)
             .map((source) => [source.objectId, {
@@ -1216,6 +1271,32 @@ async function executeToolCallUnsafe(
               updatedAt: source.updatedAt,
             }]),
         ).values()]
+        if (fallback.serverPaginated) {
+          const snapshotUpdatedAt = cursorCheck.cursor
+            ? cursorCheck.cursor.u
+            : maxIsoTimestamp([
+                (options.now ? options.now() : new Date()).toISOString(),
+                ...deduped.map((item) => item.updatedAt),
+              ])
+          const nextOffset = offset + fallback.rawCount
+          const remaining = fallback.total !== null ? Math.max(0, fallback.total - nextOffset) : undefined
+          const hasMore = fallback.hasMore && fallback.rawCount > 0
+          const nextCursor = hasMore
+            ? encodePageCursor({
+                q: fingerprint,
+                p: pageNumber + 1,
+                o: nextOffset,
+                s: 'relevance',
+                u: snapshotUpdatedAt,
+              })
+            : null
+          return {
+            type: 'objects',
+            objects: deduped.map(({ id, title, type, icon }) => ({ id, title, type, icon })),
+            next_cursor: nextCursor,
+            ...(remaining !== undefined && remaining > 0 ? { remaining } : {}),
+          }
+        }
         const page = paginateSnapshotItems(deduped, {
           limit: limit.value,
           cursor: cursorCheck.cursor,
@@ -1265,22 +1346,59 @@ async function executeToolCallUnsafe(
         const fingerprint = queryFingerprint('wiki_search', workspaceId, { query })
         const cursorCheck = readOptionalCursor(input, fingerprint, 'relevance')
         if (!cursorCheck.ok) return cursorCheck.error
-        const allSources = await searchWorkspaceKnowledgeServer(workspaceId, query, 50)
-        const page = paginateSnapshotItems(allSources, {
+        const offset = cursorCheck.cursor?.o ?? 0
+        const pageNumber = cursorCheck.cursor?.p ?? 1
+        const updatedBefore = cursorCheck.cursor?.u ?? null
+        const response = await searchWorkspaceKnowledgePageServer(workspaceId, query, {
           limit: limit.value,
-          cursor: cursorCheck.cursor,
-          fingerprint,
-          sort: 'relevance',
-          getUpdatedAt: (source) => source.updatedAt,
+          offset,
+          updatedBefore,
         })
-        const note = !cursorCheck.cursor && page.items.length <= 2
+
+        let sources: WorkspaceKnowledgeSource[]
+        let nextCursor: string | null
+        let remaining: number | undefined
+        if (response.serverPaginated) {
+          const snapshotUpdatedAt = cursorCheck.cursor
+            ? cursorCheck.cursor.u
+            : maxIsoTimestamp([
+                (options.now ? options.now() : new Date()).toISOString(),
+                ...response.items.map((source) => source.updatedAt),
+              ])
+          const nextOffset = offset + response.rawCount
+          remaining = response.total !== null ? Math.max(0, response.total - nextOffset) : undefined
+          const hasMore = response.hasMore && response.rawCount > 0
+          nextCursor = hasMore
+            ? encodePageCursor({
+                q: fingerprint,
+                p: pageNumber + 1,
+                o: nextOffset,
+                s: 'relevance',
+                u: snapshotUpdatedAt,
+              })
+            : null
+          sources = response.items
+        } else {
+          const page = paginateSnapshotItems(response.items, {
+            limit: limit.value,
+            cursor: cursorCheck.cursor,
+            fingerprint,
+            sort: 'relevance',
+            getUpdatedAt: (source) => source.updatedAt,
+          })
+          sources = page.items
+          nextCursor = page.nextCursor
+          remaining = page.remaining > 0 ? page.remaining : undefined
+        }
+
+        const note = !cursorCheck.cursor && sources.length <= 2
           ? await probeDegradedKnowledgeNote(workspaceId)
           : undefined
         return {
           type: 'knowledge_sources',
-          sources: page.items,
-          next_cursor: page.nextCursor,
-          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          sources,
+          next_cursor: nextCursor,
+          ...(remaining !== undefined && remaining > 0 ? { remaining } : {}),
           ...(note ? { note } : {}),
         }
       }
@@ -1350,10 +1468,104 @@ async function executeToolCallUnsafe(
           id,
           max_snippet_chars: maxSnippetChars.value,
         })
-        const cursorCheck = readOptionalCursor(input, fingerprint, 'source_id')
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'backlinks')
         if (!cursorCheck.ok) return cursorCheck.error
 
-        const source = await getWorkspaceKnowledgeObjectServer(workspaceId, id, false)
+        const offset = cursorCheck.cursor?.o ?? 0
+        const pageNumber = cursorCheck.cursor?.p ?? 1
+        const updatedBefore = cursorCheck.cursor?.u ?? null
+
+        try {
+          const response = await listObjectBacklinksServer(workspaceId, id, {
+            limit: limit.value,
+            offset,
+            updatedBefore,
+            maxSnippetChars: maxSnippetChars.value,
+          })
+          const availability: WorkspaceKnowledgeAvailability =
+            response.availability === 'encrypted' || response.availability === 'encrypted_locked'
+              ? 'encrypted_locked'
+              : 'available'
+          // Pin the snapshot ceiling to linking objects' own updatedAt, NEVER target.updatedAt.
+          const snapshotUpdatedAt = cursorCheck.cursor
+            ? cursorCheck.cursor.u
+            : maxIsoTimestamp(response.items.map((item) => item.updatedAt))
+          const nextOffset = offset + response.rawCount
+          const remaining = Math.max(0, response.total - nextOffset)
+          const hasMore = response.hasMore && response.rawCount > 0
+          const nextCursor = hasMore
+            ? encodePageCursor({
+                q: fingerprint,
+                p: pageNumber + 1,
+                o: nextOffset,
+                s: 'backlinks',
+                u: snapshotUpdatedAt,
+              })
+            : null
+
+          let encryptedSources = 0
+          const backlinks: McpBacklinkItem[] = response.items.map((item) => {
+            if (item.encrypted) {
+              encryptedSources += 1
+              return {
+                source_id: item.sourceId,
+                title: item.title,
+                snippet: null,
+                deep_link: item.deepLink,
+                object_type: item.objectType,
+                kind: item.kind,
+                encrypted: true,
+              }
+            }
+            const snippet = item.snippet !== null && item.snippet.length > maxSnippetChars.value
+              ? `${item.snippet.slice(0, maxSnippetChars.value)}…`
+              : item.snippet
+            return {
+              source_id: item.sourceId,
+              title: item.title,
+              snippet,
+              deep_link: item.deepLink,
+              object_type: item.objectType,
+              kind: item.kind,
+            }
+          })
+
+          const notes: string[] = []
+          if (availability === 'encrypted_locked') {
+            notes.push('This workspace or object is end-to-end encrypted; server-side backlink detection cannot inspect encrypted page bodies.')
+          }
+          if (encryptedSources > 0) {
+            notes.push(`${encryptedSources} linking object(s) have end-to-end encrypted content; their snippets are omitted.`)
+          }
+
+          return {
+            type: 'backlinks',
+            target: {
+              id: response.target.id,
+              title: response.target.title,
+              type: response.target.objectType,
+            },
+            availability,
+            backlinks,
+            next_cursor: nextCursor,
+            total: response.total,
+            ...(remaining > 0 ? { remaining } : {}),
+            ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
+          }
+        } catch (error) {
+          if (!(error instanceof AuroraApiError && error.status === 404)) throw error
+        }
+
+        // Clean 404 fallback for older AuroraCloud servers without /api/mcp/workspaces/:workspaceId/objects/:objectId/backlinks.
+        let source: WorkspaceKnowledgeSource | null
+        try {
+          source = await getWorkspaceKnowledgeObjectServer(workspaceId, id, false)
+        } catch (error) {
+          if (error instanceof AuroraApiError && error.status === 404) {
+            return notFound(`Object ${id} not found in this workspace`)
+          }
+          throw error
+        }
         if (!source) return notFound(`Object ${id} not found in this workspace`)
 
         const uniqueBacklinks = [...new Map(
@@ -1362,22 +1574,38 @@ async function executeToolCallUnsafe(
             .map((rel) => [rel.objectId, rel]),
         ).values()].sort((a, b) => a.objectId.localeCompare(b.objectId))
 
+        // Fetch per-source updated_at (NEVER target source.updatedAt) so editing the target
+        // object between page 1 and page 2 cannot wipe subsequent pages.
+        let sourceObjectsById = new Map<string, AuroraObjectRecord>()
+        if (uniqueBacklinks.length > 0) {
+          try {
+            const loadedSources = await listObjectsByIds(uniqueBacklinks.map((rel) => rel.objectId), workspaceId)
+            sourceObjectsById = new Map(loadedSources.map((obj) => [obj.id, obj]))
+          } catch (error) {
+            if (!(error instanceof AuroraApiError && error.status === 404)) throw error
+          }
+        }
+
         const page = paginateSnapshotItems(uniqueBacklinks, {
           limit: limit.value,
           cursor: cursorCheck.cursor,
           fingerprint,
-          sort: 'source_id',
-          getUpdatedAt: () => source.updatedAt,
+          sort: 'backlinks',
+          getUpdatedAt: (rel) => sourceObjectsById.get(rel.objectId)?.updated_at ?? null,
         })
 
-        let contentMap = new Map<string, { encrypted: boolean; doc: Record<string, unknown> | null }>()
+        let contentMap = new Map<string, AuroraContentLookupEntry>()
         if (page.items.length > 0) {
-          contentMap = await listContentRecords(page.items.map((item) => item.objectId), workspaceId)
-            .catch(() => new Map())
+          try {
+            contentMap = await listContentRecords(page.items.map((item) => item.objectId), workspaceId)
+          } catch (error) {
+            if (!(error instanceof AuroraApiError && error.status === 403)) throw error
+          }
         }
 
         let encryptedSources = 0
         const backlinks: McpBacklinkItem[] = page.items.map((rel) => {
+          const sourceObj = sourceObjectsById.get(rel.objectId)
           const entry = contentMap.get(rel.objectId)
           if (entry?.encrypted) {
             encryptedSources += 1
@@ -1386,6 +1614,7 @@ async function executeToolCallUnsafe(
               title: rel.title && !isEncryptedMetadataValue(rel.title) ? rel.title : null,
               snippet: null,
               deep_link: `/object/${rel.objectId}`,
+              ...(sourceObj ? { object_type: sourceObj.type } : {}),
               encrypted: true,
             }
           }
@@ -1395,6 +1624,7 @@ async function executeToolCallUnsafe(
             title: rel.title && !isEncryptedMetadataValue(rel.title) ? rel.title : null,
             snippet: extracted?.snippet ?? null,
             deep_link: `/object/${rel.objectId}`,
+            ...(sourceObj ? { object_type: sourceObj.type } : {}),
           }
         })
 
@@ -1748,6 +1978,7 @@ async function executeToolCallUnsafe(
         const read = await readConsistently(id, workspaceId, {
           content: includeContent,
           properties: includeProperties,
+          format,
         })
         if (read === 'not_found') return notFound(`Object ${id} not found in this workspace`)
         if (read === 'unstable') return unstableRead(id)
@@ -1791,12 +2022,19 @@ async function executeToolCallUnsafe(
 
         if (includeContent) {
           const content = read.content!
-          if (content.availability === 'available' && content.text !== null) {
-            let sourceText = format === 'markdown' && content.doc?.['type'] === 'doc'
-              ? tipTapDocToMarkdown(content.doc)
-              : content.text
+          const isMarkdownDoc = format === 'markdown' && content.doc?.['type'] === 'doc'
+          const renderedSourceText = content.availability === 'available' && content.text !== null
+            ? (isMarkdownDoc ? tipTapDocToMarkdown(content.doc!) : content.text)
+            : (content.availability === 'empty' && isMarkdownDoc ? tipTapDocToMarkdown(content.doc!) : null)
+          if (renderedSourceText !== null && renderedSourceText.trim().length > 0) {
+            let sourceText = renderedSourceText
             if (section) {
-              const matchedSection = extractSectionFromDoc(content.doc, sourceText, section, format === 'markdown' ? tipTapDocToMarkdown : undefined)
+              const matchedSection = extractSectionFromDoc(
+                content.doc,
+                sourceText,
+                section,
+                isMarkdownDoc ? tipTapDocToMarkdown : undefined,
+              )
               if (matchedSection === null) return notFound(`Section "${section}" not found in object ${id}`)
               sourceText = matchedSection
             }
@@ -1868,10 +2106,22 @@ async function executeToolCallUnsafe(
         for (const key of ['overdue', 'has_due_date', 'recurring', 'include_completed'] as const) {
           if (input[key] !== undefined && typeof input[key] !== 'boolean') return invalidInput(`${key} must be true or false`)
         }
-        const fingerprint = taskQueryFingerprint(input)
-        const cursorRaw = readString(input['cursor'])
-        const offset = cursorRaw === null ? 0 : decodeTaskCursor(cursorRaw, fingerprint)
-        if (offset === null) return invalidInput('cursor is not valid for this query. Start again without a cursor.')
+        const fingerprint = queryFingerprint('list_tasks', workspaceId, {
+          status: input['status'],
+          status_group: statusGroupRaw ?? undefined,
+          task_list: input['task_list'],
+          assignee: input['assignee'],
+          label: input['label'],
+          due_before: input['due_before'],
+          due_after: input['due_after'],
+          overdue: input['overdue'],
+          has_due_date: input['has_due_date'],
+          recurring: input['recurring'],
+          include_completed: input['include_completed'] === true,
+          sort,
+        })
+        const cursorCheck = readOptionalCursor(input, fingerprint, sort)
+        if (!cursorCheck.ok) return cursorCheck.error
 
         // A bounded number of requests whatever the page size: one task read, batched properties, statuses, lists, members.
         const [tasks, statuses, snapshot, members] = await Promise.all([
@@ -1921,8 +2171,13 @@ async function executeToolCallUnsafe(
           tasks.map((task) => toTaskRow(task, context)).filter((row) => matchesTaskFilters(row, filters, statuses.judged)),
           sort,
         )
-        const page = matching.slice(offset, offset + limit.value)
-        const nextOffset = offset + page.length
+        const page = paginateSnapshotItems(matching, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort,
+          getUpdatedAt: (row) => row.updated_at,
+        })
         const notes: string[] = []
         if (tasks.length >= PLANNING_TASKS_MAX) notes.push(`Only the ${PLANNING_TASKS_MAX} most recently updated tasks are searched.`)
         const encryptedFields = [...new Set(matching.flatMap((row) => row.encrypted_fields ?? []))]
@@ -1938,9 +2193,10 @@ async function executeToolCallUnsafe(
         }
         return {
           type: 'tasks',
-          tasks: page,
-          next_cursor: nextOffset < matching.length ? encodeTaskCursor(nextOffset, fingerprint) : null,
-          total: matching.length,
+          tasks: page.items,
+          next_cursor: page.nextCursor,
+          total: page.total,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
           ...(notes.length ? { note: notes.join(' ') } : {}),
         }
       }
@@ -3078,7 +3334,9 @@ export function formatToolResult(result: ToolResult): string {
     case 'tasks': {
       if (!result.tasks.length) return result.note ? `No tasks found. ${result.note}` : 'No tasks found.'
       const lines = result.tasks.map(formatTaskRow)
-      lines.push(`${result.tasks.length} of ${result.total} matching task(s).${result.next_cursor ? ` More: cursor ${result.next_cursor}` : ''}`)
+      lines.push(`${result.tasks.length} of ${result.total} matching task(s).`)
+      const footer = formatCursorFooter(result.next_cursor, result.remaining)
+      if (footer) lines.push(footer)
       if (result.note) lines.push(`Note: ${result.note}`)
       return lines.join('\n')
     }

@@ -385,7 +385,7 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
     assert.equal(state.writes.length, 0)
   })
 
-  // Non-doc structured content (artifact) cannot be clobbered by append_block(format: "markdown").
+  // Non-doc structured content (artifact, presentation, canvas) cannot be clobbered by append_block in EITHER text or markdown mode.
   const artifactState: PageState = {
     title: 'Deck',
     type: 'artifact',
@@ -394,9 +394,13 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
     writes: [],
   }
   await withPageBackend(artifactState, async () => {
-    const appendArtifact = await executeToolCall('append_block', { id: 'obj-1', text: '# Nope', format: 'markdown' }, WS)
-    assert.equal(appendArtifact.type, 'error')
-    assert.equal(appendArtifact.code, 'invalid_input')
+    const appendArtifactMd = await executeToolCall('append_block', { id: 'obj-1', text: '# Nope', format: 'markdown' }, WS)
+    assert.equal(appendArtifactMd.type, 'error')
+    assert.equal(appendArtifactMd.code, 'invalid_input')
+
+    const appendArtifactText = await executeToolCall('append_block', { id: 'obj-1', text: 'Plain nope' }, WS)
+    assert.equal(appendArtifactText.type, 'error')
+    assert.equal(appendArtifactText.code, 'invalid_input')
     assert.equal(artifactState.writes.length, 0)
 
     // Reading an artifact with format: "markdown" still returns its safe summary.
@@ -405,6 +409,42 @@ test('invalid format values fail before network access and E2EE / non-doc bounda
     if (readArtifact.type === 'object') {
       assert.equal(readArtifact.availability, 'available')
       assert.match(readArtifact.content ?? '', /Artifact \(tier: static-design/)
+    }
+  })
+
+  // append_block in default text mode carries optimistic _expected_record revision guard.
+  const docState: PageState = {
+    title: 'Guarded',
+    type: 'page',
+    contentJson: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Existing' }] }] },
+    updatedAt: OBJECT_UPDATED_AT,
+    writes: [],
+  }
+  await withPageBackend(docState, async () => {
+    const appended = await executeToolCall('append_block', { id: 'obj-1', text: 'Added line' }, WS)
+    assert.equal(appended.type, 'content_appended')
+    assert.equal(docState.writes.length, 1)
+    assert.deepEqual(docState.writes[0]?.body['_expected_record'], { updated_at: OBJECT_UPDATED_AT })
+  })
+
+  // Deeply nested stored TipTap doc is read without recursive stack overflow.
+  let nested: Record<string, unknown> = { type: 'text', text: 'deep leaf' }
+  for (let i = 0; i < 4000; i += 1) {
+    nested = { type: 'blockquote', content: [nested] }
+  }
+  const deepState: PageState = {
+    title: 'Deep',
+    type: 'page',
+    contentJson: { type: 'doc', content: [nested] },
+    updatedAt: OBJECT_UPDATED_AT,
+    writes: [],
+  }
+  await withPageBackend(deepState, async () => {
+    const readDeep = await executeToolCall('get_object', { id: 'obj-1', format: 'text' }, WS)
+    assert.equal(readDeep.type, 'object')
+    if (readDeep.type === 'object') {
+      assert.equal(readDeep.availability, 'available')
+      assert.equal(readDeep.content, 'deep leaf')
     }
   })
 })

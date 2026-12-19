@@ -19,7 +19,7 @@ import {
   TASK_LIST_PROPERTY_KEYS as LIST_KEYS,
   TASK_PROPERTY_KEYS as KEYS,
 } from './auroraContract.js'
-import { appendBlocksToDocument, selectDailyNoteCandidate } from './dailyNotes.js'
+import { appendBlocksToDocument, plainTextToParagraphNodes, selectDailyNoteCandidate } from './dailyNotes.js'
 import { tipTapDocToMarkdown, type ContentFormat } from './markdown.js'
 import { emitDiagnosticLog, recordHttpRequestDiagnostic, sanitizeRequestPath } from './diagnostics.js'
 import {
@@ -204,7 +204,73 @@ export type WorkspaceKnowledgeResponse = {
   workspaceId: string
   query: string | null
   limit: number
+  offset?: number
+  total?: number
+  hasMore?: boolean
   items: WorkspaceKnowledgeSource[]
+}
+
+export type WorkspaceKnowledgeSearchOptions = {
+  limit?: number
+  offset?: number
+  updatedBefore?: string | null
+  type?: string
+}
+
+export type WorkspaceKnowledgeSearchPage = {
+  items: WorkspaceKnowledgeSource[]
+  offset: number
+  total: number | null
+  hasMore: boolean
+  rawCount: number
+  serverPaginated: boolean
+}
+
+export type AuroraObjectSearchItem = {
+  id: string
+  title: string | null
+  objectType: string
+  icon: string | null
+  updatedAt: string | null
+  deepLink: string
+}
+
+export type AuroraObjectSearchPage = {
+  workspaceId: string
+  query: string
+  limit: number
+  offset: number
+  total: number
+  hasMore: boolean
+  items: AuroraObjectSearchItem[]
+  rawCount: number
+}
+
+export type AuroraBacklinkItem = {
+  sourceId: string
+  title: string | null
+  objectType: string
+  updatedAt: string | null
+  snippet: string | null
+  encrypted: boolean
+  deepLink: string
+  kind: 'link' | 'relation'
+}
+
+export type AuroraBacklinksResponse = {
+  target: {
+    id: string
+    title: string | null
+    objectType: string
+    updatedAt: string | null
+  }
+  availability: 'available' | 'encrypted' | 'encrypted_locked'
+  limit: number
+  offset: number
+  total: number
+  hasMore: boolean
+  items: AuroraBacklinkItem[]
+  rawCount: number
 }
 
 type AuthRecord = Record<string, unknown> | null
@@ -1240,7 +1306,7 @@ export async function getContent(
     }
     const parsed = (typeof json === 'string' ? JSON.parse(json) : json) as Record<string, unknown>
     const format = options.format ?? 'text'
-    const text = format === 'markdown' && parsed['type'] !== 'artifact' && parsed['type'] !== 'presentation'
+    const text = format === 'markdown' && parsed['type'] === 'doc'
       ? tipTapDocToMarkdown(parsed)
       : extractTextFromDoc(parsed)
     return text.trim()
@@ -1262,7 +1328,11 @@ export async function getContent(
  * 3,000-character truncation so `get_object` can enforce explicit `max_chars`,
  * `offset`, and `section` slicing (#53).
  */
-export async function getFullContent(objectId: string, workspaceId: string): Promise<FullContentReadResult> {
+export async function getFullContent(
+  objectId: string,
+  workspaceId: string,
+  options: { format?: ContentFormat } = {},
+): Promise<FullContentReadResult> {
   try {
     const obj = await getObject(objectId, workspaceId)
     if (!obj) return { availability: 'not_found', text: null, doc: null }
@@ -1288,7 +1358,10 @@ export async function getFullContent(objectId: string, workspaceId: string): Pro
       return { availability: 'encrypted_locked', text: null, doc: null }
     }
     const parsed = (typeof json === 'string' ? JSON.parse(json) : json) as Record<string, unknown>
-    const text = extractTextFromDoc(parsed, false)
+    const format = options.format ?? 'text'
+    const text = format === 'markdown' && parsed['type'] === 'doc'
+      ? tipTapDocToMarkdown(parsed)
+      : extractTextFromDoc(parsed, false)
     return text.trim()
       ? { availability: 'available', text, doc: parsed }
       : { availability: 'empty', text: null, doc: parsed }
@@ -1439,20 +1512,257 @@ async function readContentSnapshot(objectId: string, workspaceId: string): Promi
   return { document: document as Record<string, unknown>, revision }
 }
 
+export async function searchWorkspaceKnowledgePageServer(
+  workspaceId: string,
+  query: string,
+  options: WorkspaceKnowledgeSearchOptions = {},
+): Promise<WorkspaceKnowledgeSearchPage> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  const trimmedQuery = query.trim()
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 20))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  if (!trimmedWorkspaceId || !trimmedQuery) {
+    return { items: [], offset: clampedOffset, total: 0, hasMore: false, rawCount: 0, serverPaginated: false }
+  }
+
+  const queryParts = [
+    `q=${encodeURIComponent(trimmedQuery)}`,
+    `limit=${clampedLimit}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+  if (options.type) queryParts.push(`type=${encodeURIComponent(options.type)}`)
+
+  const payload = await getAuroraClient().request<Partial<WorkspaceKnowledgeResponse>>(
+    `${auroraRoute('knowledgeSearch', { workspaceId: trimmedWorkspaceId })}?${queryParts.join('&')}`,
+    { method: 'GET' },
+  )
+  const rawCount = Array.isArray(payload?.items) ? payload.items.length : 0
+  const normalized = normalizeWorkspaceKnowledgeResponse(payload)
+  const serverPaginated =
+    normalized.hasMore !== undefined
+    || normalized.total !== undefined
+    || normalized.offset !== undefined
+  const offset = normalized.offset ?? clampedOffset
+  const total = normalized.total ?? null
+  const hasMore = normalized.hasMore ?? (total !== null ? offset + rawCount < total : false)
+  return {
+    items: normalized.items,
+    offset,
+    total,
+    hasMore,
+    rawCount,
+    serverPaginated,
+  }
+}
+
 export async function searchWorkspaceKnowledgeServer(
   workspaceId: string,
   query: string,
   limit = 20,
 ): Promise<WorkspaceKnowledgeSource[]> {
+  const page = await searchWorkspaceKnowledgePageServer(workspaceId, query, { limit })
+  return page.items
+}
+
+export async function searchWorkspaceObjectsServer(
+  workspaceId: string,
+  query: string,
+  options: { limit?: number; offset?: number; type?: string; updatedBefore?: string | null } = {},
+): Promise<AuroraObjectSearchPage> {
   const trimmedWorkspaceId = workspaceId.trim()
   const trimmedQuery = query.trim()
-  if (!trimmedWorkspaceId || !trimmedQuery) return []
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 10))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  if (!trimmedWorkspaceId || !trimmedQuery) {
+    return {
+      workspaceId: trimmedWorkspaceId,
+      query: trimmedQuery,
+      limit: clampedLimit,
+      offset: clampedOffset,
+      total: 0,
+      hasMore: false,
+      items: [],
+      rawCount: 0,
+    }
+  }
 
-  const payload = await getAuroraClient().request<Partial<WorkspaceKnowledgeResponse>>(
-    `${auroraRoute('knowledgeSearch', { workspaceId: trimmedWorkspaceId })}?q=${encodeURIComponent(trimmedQuery)}&limit=${Math.max(1, Math.min(50, limit))}`,
+  const queryParts = [
+    `q=${encodeURIComponent(trimmedQuery)}`,
+    `limit=${clampedLimit}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.type) queryParts.push(`type=${encodeURIComponent(options.type)}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+
+  const payload = await getAuroraClient().request<Record<string, unknown>>(
+    `${auroraRoute('mcpObjectSearch', { workspaceId: encodeURIComponent(trimmedWorkspaceId) })}?${queryParts.join('&')}`,
     { method: 'GET' },
   )
-  return normalizeWorkspaceKnowledgeResponse(payload).items
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload['items'])) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request without its items list.')
+  }
+
+  const rawItems = payload['items'] as unknown[]
+  const parsed: AuroraObjectSearchItem[] = []
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request with an invalid row.')
+    }
+    const row = entry as Record<string, unknown>
+    const id = typeof row['id'] === 'string' ? row['id'].trim() : ''
+    const objectType = typeof row['objectType'] === 'string' && row['objectType'].trim()
+      ? row['objectType'].trim()
+      : ''
+    if (!id || !objectType) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered an object search request with a row this server cannot read.')
+    }
+    if (isHiddenSystemObjectType(objectType)) continue
+    const rawTitle = typeof row['title'] === 'string' ? row['title'] : null
+    parsed.push({
+      id,
+      title: rawTitle && !isEncryptedMetadataValue(rawTitle) ? rawTitle : null,
+      objectType,
+      icon: typeof row['icon'] === 'string' && row['icon'] ? row['icon'] : null,
+      updatedAt: typeof row['updatedAt'] === 'string' && row['updatedAt'] ? row['updatedAt'] : null,
+      deepLink: typeof row['deepLink'] === 'string' && row['deepLink'] ? row['deepLink'] : `/object/${id}`,
+    })
+  }
+
+  const offset = typeof payload['offset'] === 'number' && Number.isInteger(payload['offset']) && payload['offset'] >= 0
+    ? payload['offset']
+    : clampedOffset
+  const total = typeof payload['total'] === 'number' && Number.isInteger(payload['total']) && payload['total'] >= 0
+    ? payload['total']
+    : offset + rawItems.length
+  const hasMore = typeof payload['hasMore'] === 'boolean'
+    ? payload['hasMore']
+    : offset + rawItems.length < total
+
+  return {
+    workspaceId: typeof payload['workspaceId'] === 'string' ? payload['workspaceId'] : trimmedWorkspaceId,
+    query: typeof payload['query'] === 'string' ? payload['query'] : trimmedQuery,
+    limit: typeof payload['limit'] === 'number' && Number.isInteger(payload['limit']) ? payload['limit'] : clampedLimit,
+    offset,
+    total,
+    hasMore,
+    items: parsed,
+    rawCount: rawItems.length,
+  }
+}
+
+export async function listObjectBacklinksServer(
+  workspaceId: string,
+  objectId: string,
+  options: { limit?: number; offset?: number; updatedBefore?: string | null; maxSnippetChars?: number } = {},
+): Promise<AuroraBacklinksResponse> {
+  const trimmedWorkspaceId = workspaceId.trim()
+  const trimmedObjectId = objectId.trim()
+  if (!trimmedWorkspaceId || !trimmedObjectId) {
+    throw new ToolInputError('workspace_id and object id are required')
+  }
+
+  const clampedLimit = Math.max(1, Math.min(50, options.limit ?? 20))
+  const clampedOffset = Math.max(0, Math.min(10_000, options.offset ?? 0))
+  const clampedSnippetChars = Math.max(40, Math.min(500, options.maxSnippetChars ?? 120))
+  const queryParts = [
+    `limit=${clampedLimit}`,
+    `maxSnippetChars=${clampedSnippetChars}`,
+  ]
+  if (clampedOffset > 0) queryParts.push(`offset=${clampedOffset}`)
+  if (options.updatedBefore) queryParts.push(`updatedBefore=${encodeURIComponent(options.updatedBefore)}`)
+
+  const payload = await getAuroraClient().request<Record<string, unknown>>(
+    `${auroraRoute('mcpObjectBacklinks', {
+      workspaceId: encodeURIComponent(trimmedWorkspaceId),
+      objectId: encodeURIComponent(trimmedObjectId),
+    })}?${queryParts.join('&')}`,
+    { method: 'GET' },
+  )
+  if (
+    !payload
+    || typeof payload !== 'object'
+    || !payload['target']
+    || typeof payload['target'] !== 'object'
+    || Array.isArray(payload['target'])
+    || !Array.isArray(payload['items'])
+  ) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with a shape this server cannot read.')
+  }
+
+  const rawTarget = payload['target'] as Record<string, unknown>
+  const targetId = typeof rawTarget['id'] === 'string' ? rawTarget['id'].trim() : ''
+  const targetType = typeof rawTarget['objectType'] === 'string' && rawTarget['objectType'].trim()
+    ? rawTarget['objectType'].trim()
+    : 'page'
+  if (!targetId) {
+    throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request without a target object id.')
+  }
+  const rawTargetTitle = typeof rawTarget['title'] === 'string' ? rawTarget['title'] : null
+  const target = {
+    id: targetId,
+    title: rawTargetTitle && !isEncryptedMetadataValue(rawTargetTitle) ? rawTargetTitle : null,
+    objectType: targetType,
+    updatedAt: typeof rawTarget['updatedAt'] === 'string' && rawTarget['updatedAt'] ? rawTarget['updatedAt'] : null,
+  }
+
+  const rawAvailability = payload['availability']
+  const availability: AuroraBacklinksResponse['availability'] =
+    rawAvailability === 'encrypted' || rawAvailability === 'encrypted_locked'
+      ? rawAvailability
+      : 'available'
+
+  const rawItems = payload['items'] as unknown[]
+  const items: AuroraBacklinkItem[] = []
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with an invalid item.')
+    }
+    const row = entry as Record<string, unknown>
+    const sourceId = typeof row['sourceId'] === 'string' ? row['sourceId'].trim() : ''
+    const objectType = typeof row['objectType'] === 'string' && row['objectType'].trim()
+      ? row['objectType'].trim()
+      : 'page'
+    if (!sourceId) {
+      throw new AuroraApiError(502, 'server_error', 'AuroraCloud answered a backlinks request with an item missing sourceId.')
+    }
+    if (isHiddenSystemObjectType(objectType)) continue
+    const encrypted = Boolean(row['encrypted'])
+    const rawTitle = typeof row['title'] === 'string' ? row['title'] : null
+    const rawSnippet = typeof row['snippet'] === 'string' ? row['snippet'] : null
+    const snippet = encrypted || !rawSnippet || isEncryptedMetadataValue(rawSnippet) ? null : rawSnippet
+    items.push({
+      sourceId,
+      title: rawTitle && !isEncryptedMetadataValue(rawTitle) ? rawTitle : null,
+      objectType,
+      updatedAt: typeof row['updatedAt'] === 'string' && row['updatedAt'] ? row['updatedAt'] : null,
+      snippet,
+      encrypted,
+      deepLink: typeof row['deepLink'] === 'string' && row['deepLink'] ? row['deepLink'] : `/object/${sourceId}`,
+      kind: row['kind'] === 'relation' ? 'relation' : 'link',
+    })
+  }
+
+  const offset = typeof payload['offset'] === 'number' && Number.isInteger(payload['offset']) && payload['offset'] >= 0
+    ? payload['offset']
+    : clampedOffset
+  const total = typeof payload['total'] === 'number' && Number.isInteger(payload['total']) && payload['total'] >= 0
+    ? payload['total']
+    : offset + rawItems.length
+  const hasMore = typeof payload['hasMore'] === 'boolean'
+    ? payload['hasMore']
+    : offset + rawItems.length < total
+
+  return {
+    target,
+    availability,
+    limit: typeof payload['limit'] === 'number' && Number.isInteger(payload['limit']) ? payload['limit'] : clampedLimit,
+    offset,
+    total,
+    hasMore,
+    items,
+    rawCount: rawItems.length,
+  }
 }
 
 export async function getWorkspaceKnowledgeObjectServer(
@@ -1602,17 +1912,7 @@ export async function getObjectE2eeStatus(objectId: string, workspaceId: string)
 }
 
 export async function appendContentText(objectId: string, workspaceId: string, text: string): Promise<void> {
-  const current = await getContentJson(objectId, workspaceId)
-  const currentContent = Array.isArray(current?.['content']) ? current['content'] as Record<string, unknown>[] : []
-  const appended = text.split('\n').map((line) => ({
-    type: 'paragraph',
-    content: line ? [{ type: 'text', text: line }] : [],
-  }))
-  await setContent(objectId, workspaceId, {
-    ...(current ?? { type: 'doc' }),
-    type: 'doc',
-    content: [...currentContent, ...appended],
-  })
+  await appendContentNodes(objectId, workspaceId, plainTextToParagraphNodes(text))
 }
 
 export async function appendContentNodes(
@@ -2312,12 +2612,25 @@ function extractTextFromDoc(doc: Record<string, unknown>, preview = true): strin
     return !preview || full.length <= 3000 ? full : `${full.slice(0, 3000)}… (truncated)`
   }
   const parts: string[] = []
-  function walk(node: Record<string, unknown>) {
+  const stack: unknown[] = [doc]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current || typeof current !== 'object') continue
+    if (Array.isArray(current)) {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        stack.push(current[i])
+      }
+      continue
+    }
+    const node = current as Record<string, unknown>
     if (typeof node['text'] === 'string') parts.push(node['text'])
-    const content = node['content'] as Record<string, unknown>[] | undefined
-    if (content) content.forEach(walk)
+    const content = node['content']
+    if (Array.isArray(content)) {
+      for (let i = content.length - 1; i >= 0; i -= 1) {
+        stack.push(content[i])
+      }
+    }
   }
-  walk(doc)
   const full = parts.join(' ')
   if (!preview || full.length <= 3000) return full
   // Append a visible truncation marker so callers can tell the content was cut.
@@ -2342,10 +2655,20 @@ function normalizeWorkspaceKnowledgeResponse(
   const items = (normalized as WorkspaceKnowledgeSource[])
     // Hidden system objects are never knowledge, whichever wiki tool asked.
     .filter((item) => !isHiddenSystemObjectType(item.objectType))
+  const offset = typeof payload?.offset === 'number' && Number.isInteger(payload.offset) && payload.offset >= 0
+    ? payload.offset
+    : undefined
+  const total = typeof payload?.total === 'number' && Number.isInteger(payload.total) && payload.total >= 0
+    ? payload.total
+    : undefined
+  const hasMore = typeof payload?.hasMore === 'boolean' ? payload.hasMore : undefined
   return {
     workspaceId: typeof payload?.workspaceId === 'string' ? payload.workspaceId : '',
     query: typeof payload?.query === 'string' ? payload.query : null,
     limit: typeof payload?.limit === 'number' && Number.isFinite(payload.limit) ? payload.limit : items.length,
+    ...(offset !== undefined ? { offset } : {}),
+    ...(total !== undefined ? { total } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
     items,
   }
 }

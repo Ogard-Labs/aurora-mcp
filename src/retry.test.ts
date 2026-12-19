@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 import {
+  createIsolatedAuroraClient,
   createObject,
   getAuroraClient,
   getObject,
@@ -467,4 +468,80 @@ test('fake server: 410 Gone, 4xx responses, and 500 are never retried', async ()
       assert.equal(attempts, 1, `HTTP ${statusCode} must never be retried`)
     })
   }
+})
+
+test('isolated client never retries 3xx redirects and classifies safe GET body TimeoutError as timeout', async () => {
+  // 1. 3xx redirect rejected on attempt 1 with zero retries.
+  let redirectAttempts = 0
+  const redirectClient = createIsolatedAuroraClient({
+    apiUrl: 'https://api.example.invalid',
+    token: 'aur_mcp_client_synth_redirect',
+    timeoutMs: 5_000,
+    fetchImpl: async () => {
+      redirectAttempts += 1
+      return new Response(null, { status: 302, headers: { location: 'https://evil.example/' } })
+    },
+  })
+  await assert.rejects(
+    () => redirectClient.request('/api/mcp/workspaces', { method: 'GET' }),
+    (error: unknown) => error instanceof AuroraApiError && error.code === 'network_error',
+  )
+  assert.equal(redirectAttempts, 1)
+
+  // 2. response.json() TimeoutError on safe GET is classified as retryable 'timeout'.
+  let getAttempts = 0
+  const getTimeoutClient = createIsolatedAuroraClient({
+    apiUrl: 'https://api.example.invalid',
+    token: 'aur_mcp_client_synth_timeout',
+    timeoutMs: 5_000,
+    fetchImpl: async () => {
+      getAttempts += 1
+      if (getAttempts === 1) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          type: 'basic',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async json() {
+            const err = new Error('body read timed out')
+            err.name = 'TimeoutError'
+            throw err
+          },
+        } as unknown as Response
+      }
+      return Response.json({ items: [] })
+    },
+  })
+  const ok = await getTimeoutClient.request<{ items: unknown[] }>('/api/mcp/workspaces', { method: 'GET' })
+  assert.deepEqual(ok, { items: [] })
+  assert.equal(getAttempts, 2)
+
+  // 3. response.json() TimeoutError on PATCH is NOT retried (status stays 200).
+  let patchAttempts = 0
+  const patchTimeoutClient = createIsolatedAuroraClient({
+    apiUrl: 'https://api.example.invalid',
+    token: 'aur_mcp_client_synth_patch_timeout',
+    timeoutMs: 5_000,
+    fetchImpl: async () => {
+      patchAttempts += 1
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        type: 'basic',
+        headers: new Headers({ 'content-type': 'application/json' }),
+        async json() {
+          const err = new Error('body read timed out')
+          err.name = 'TimeoutError'
+          throw err
+        },
+      } as unknown as Response
+    },
+  })
+  await assert.rejects(
+    () => patchTimeoutClient.request('/api/collections/objects/records/obj-1', { method: 'PATCH', body: { title: 'x' } }),
+    (error: unknown) => error instanceof AuroraApiError && error.code === 'timeout',
+  )
+  assert.equal(patchAttempts, 1)
 })

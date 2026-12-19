@@ -812,6 +812,8 @@ const BACKLINK_ITEM_SCHEMA: JsonObjectSchema = {
     title: nullableStringSchema,
     snippet: nullableStringSchema,
     deep_link: stringSchema,
+    object_type: stringSchema,
+    kind: { type: 'string', enum: ['link', 'relation'] },
     encrypted: { type: 'boolean' },
   },
   required: ['source_id', 'title', 'snippet', 'deep_link'],
@@ -1088,6 +1090,7 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
     },
     next_cursor: nullableStringSchema,
     total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
     note: stringSchema,
   }, ['tasks', 'next_cursor', 'total'])],
   get_task: [resultSchema('task', {
