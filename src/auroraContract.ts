@@ -140,6 +140,11 @@ export const MAX_PRESENTATION_CUSTOM_HTML_CHARS = 64_000
 export const MAX_PRESENTATION_CUSTOM_CSS_CHARS = 32_000
 export const AURORA_ASSET_URI_SCHEME = 'aurora-asset://'
 
+/** Daily note identity (auroradocs `packages/core/src/lib/dailyNotes.ts`). */
+export const DAILY_NOTE_OBJECT_TYPE = 'daily'
+export const DAILY_NOTE_COMPAT_OBJECT_TYPES = ['daily', 'note'] as const
+export const DAILY_NOTE_ICON = '📅'
+
 /** AuroraCloud routes the server calls outside the collections API. */
 export const AURORA_ROUTES = {
   apiHealth: '/health',
@@ -516,5 +521,32 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     file: 'apps/api/src/routes/mcpAttachments.ts',
     source: `assetUriScheme: '${AURORA_ASSET_URI_SCHEME}',`,
     usedBy: ['src/auroraClient.ts', 'src/mcpSurfaces.ts'],
+  },
+  {
+    id: 'daily-note-date-regex',
+    what: 'daily note title date format',
+    value: '/^\\d{4}-\\d{2}-\\d{2}$/',
+    file: 'packages/core/src/lib/dailyNotes.ts',
+    source: 'const DAILY_RE = /^\\d{4}-\\d{2}-\\d{2}$/',
+    usedBy: ['src/dailyNotes.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'daily-note-create',
+    what: 'daily note object type and icon',
+    value: `type: '${DAILY_NOTE_OBJECT_TYPE}', title: dateKey, icon: '${DAILY_NOTE_ICON}'`,
+    file: 'packages/core/src/lib/dailyNotes.ts',
+    source: `const obj = await createObject({ workspaceId, type: '${DAILY_NOTE_OBJECT_TYPE}', title: dateKey, icon: '${DAILY_NOTE_ICON}' })`,
+    usedBy: ['src/dailyNotes.ts', 'src/auroraClient.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'daily-note-types',
+    what: 'daily note lookup object types',
+    value: `(type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[0]}' || type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[1]}')`,
+    file: 'packages/core/src/lib/dailyNotes.ts',
+    source: `return title === dateKey && !isDeleted && (type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[0]}' || type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[1]}')`,
+    usedBy: ['src/dailyNotes.ts', 'src/auroraClient.ts'],
+    lineEnd: true,
   },
 ]

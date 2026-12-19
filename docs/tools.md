@@ -70,8 +70,8 @@ when `meta` is excluded.
 
 | Toolset | Purpose | Tools |
 | --- | --- | --- |
-| `core` | Workspace discovery, members, object search, lookup, and object CRUD | `list_workspaces`, `list_workspace_members`, `search_objects`, `search`, `list_objects`, `list_recent`, `get_object`, `create_object`, `update_object`, `update_object_title`, `set_content`, `append_block`, `set_property`, `delete_object`, `restore_object` |
-| `tasks` | Task lists, statuses, filtered task queries, and task mutations | `list_task_lists`, `list_task_statuses`, `list_tasks`, `get_task`, `create_task`, `update_task` |
+| `core` | Workspace discovery, members, object search, lookup, and object CRUD | `list_workspaces`, `list_workspace_members`, `search_objects`, `search`, `list_objects`, `list_recent`, `get_object`, `create_object`, `update_object`, `update_object_title`, `set_content`, `append_block`, `append_to_daily_note`, `set_property`, `delete_object`, `restore_object` |
+| `tasks` | Task lists, statuses, filtered task queries, and task mutations | `list_task_lists`, `list_task_statuses`, `list_tasks`, `get_task`, `create_task`, `quick_add_task`, `create_tasks`, `update_task` |
 | `planning` | Week planning and Canvas reading/creation | `list_week_plan`, `schedule_task_block`, `read_canvas`, `create_canvas` |
 | `knowledge` | Workspace wiki search and source lookup | `wiki_search`, `wiki_get_page`, `wiki_related`, `wiki_recent` |
 | `projects` | Bounded project resume packets and change cursors | `get_project_context`, `list_project_changes` |
@@ -123,7 +123,7 @@ including object lookup and startup membership verification.
 | `wiki_get_page` | Read one source; the client can omit full text from its result. | `read:objects`, `read:content` |
 | `wiki_related` | Find sources related to an object. | `read:objects`, `search` |
 | `wiki_recent` | List recently updated readable sources. | `read:objects` |
-| `get_object` | Return one object's metadata, stored properties, readable content, and explicit unavailable states for computed fields that require trusted local evaluation. Its `updated_at` is the revision to pass back as `expected_updated_at`. | `read:objects`, `read:content` |
+| `get_object` | Return one object's metadata, stored properties, readable content (plain text by default, or Markdown with `format: "markdown"`), and explicit unavailable states for computed fields that require trusted local evaluation. Its `updated_at` is the revision to pass back as `expected_updated_at`. | `read:objects`, `read:content` |
 | `list_workspace_members` | List members and roles in the token workspace. | `read:objects` |
 | `list_task_lists` | List task lists (Aurora's `task_list` objects, plus lists not yet converted from the legacy table). End-to-end encrypted list names are counted, not shown. | `read:objects`, `read:tasks` |
 | `list_task_statuses` | Return the workspace's task statuses with their group (`todo`, `inProgress`, `done`), or Aurora's built-ins when the workspace's own cannot be read. | `read:objects`, `read:tasks` |
@@ -156,11 +156,14 @@ including object lookup and startup membership verification.
 | `schedule_task_block` | Schedule a task or create a task-backed time block. | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` |
 | `create_object` | Create a non-task object. Refuses `task`, internal `task_list`/`workspace_config` and retired `research_*` types. | `read:objects`, `write:objects` |
 | `create_task` | Create a task and its task properties. | `read:objects`, `write:tasks`, `write:objects` |
+| `quick_add_task` | Parse a one-line quick-add task string (dates, times, `#tags`, `@assignee`, `!priority`, `/list`, `*status`) in English (`en`) or Norwegian (`nb`), resolve workspace lists/members/statuses, and create the task. Pass `dry_run: true` to return only the parsed fields without writing. | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` (`read:objects`, `read:tasks` for `dry_run: true`) |
+| `create_tasks` | Create up to 25 tasks in one call. Prevalidates every item before writing anything and returns per-item results (`created`, `error`, or `skipped`). | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` |
 | `update_task` | Update fields on an existing task. Completing a recurring task creates its next occurrence, as Aurora does. | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` |
 | `update_object_title` | **Deprecated** (scheduled for removal in the next minor release): rename an object. Use `update_object` instead. | `read:objects`, `write:objects` |
-| `update_object` | Rename an object and/or replace its plain-text content. | `read:objects`, `write:objects`; also `read:content`, `write:content` when replacing content |
-| `set_content` | Replace an object's content with plain text. | `read:objects`, `read:content`, `write:content` |
-| `append_block` | Append plain-text paragraphs to an object. | `read:objects`, `read:content`, `write:content` |
+| `update_object` | Rename an object and/or replace its content (plain text by default, or Markdown with `format: "markdown"`). | `read:objects`, `write:objects`; also `read:content`, `write:content` when replacing content |
+| `set_content` | Replace an object's content from plain text (default) or Markdown (`format: "markdown"`). | `read:objects`, `read:content`, `write:content` |
+| `append_block` | Append plain-text paragraphs (default) or Markdown blocks (`format: "markdown"`) to an object without replacing existing blocks. | `read:objects`, `read:content`, `write:content` |
+| `append_to_daily_note` | Find or create the `YYYY-MM-DD` daily note (default today in `time_zone`) using Aurora's identity (`daily` or legacy `note`, icon `📅`) and append plain-text paragraphs or Markdown blocks (`format: "markdown"`). | `read:objects`, `read:content`, `write:content`; add `write:objects` when creating a missing daily note |
 | `set_property` | Set a generic object property. | `read:objects`, `write:objects` |
 | `delete_object` | Soft-delete an object to trash. | `read:objects`, `write:objects` |
 | `restore_object` | Restore a soft-deleted object; reports whether the state changed. | `read:objects`, `write:objects` |
@@ -190,10 +193,55 @@ leaves a recurring task marked done without its next occurrence.
 `set_content` and `update_object` also accept `dry_run: true`. The result is
 `{ "type": "dry_run", … }` with the old and new title and a content summary
 (block and character counts, first changed lines, and `replaced_formatting`:
-the headings, marks, embeds and other nodes the plain-text replacement would
+the headings, marks, embeds and other nodes the replacement would
 drop, even where the text is the same). Nothing is written. Leaving
 `dry_run` out, or passing `false`, writes; any value other than `true` or
 `false` is refused as invalid input.
+
+When a new daily note is created but the content write cannot be confirmed,
+the error identifies the note. Inspect it before trying again. Aurora keeps
+the note because another editor or the original write may already have saved
+content there.
+
+### Markdown support and fallbacks
+
+`set_content`, `update_object`, `append_block`, `append_to_daily_note`, and
+`get_object` accept an optional `format` argument: `"text"` (the default) or
+`"markdown"`.
+
+- **Plain text (`format: "text"` or omitted)** behaves identically to earlier
+  versions: writes store each newline-delimited line as a plain paragraph
+  without parsing Markdown syntax, and `get_object` returns plain text.
+- **Supported Markdown elements** with stable block-to-Markdown round-tripping:
+  - Headings (`#` through `######`, levels 1–6)
+  - Paragraphs and inline marks (`**bold**`, `*italic*`, `~~strikethrough~~`,
+    inline `` `code` ``)
+  - Links (`[label](href)`) with safe destinations (`http:`, `https:`,
+    `mailto:`, `tel:`, `aurora-asset:`, or relative `/`, `./`, `../`, `#` paths)
+  - Bullet lists (`-`, `*`, `+`), ordered lists (`1.`, `2)`), and checklists
+    (`- [ ]`, `- [x]`)
+  - Fenced code blocks (` ```lang ` … ` ``` `)
+  - Blockquotes (`>`)
+  - GFM pipe tables (with `\|` escaping inside cells)
+  - Horizontal rules (`---`, `***`, `___`)
+- **Unsupported elements and fallbacks** (never an error):
+  - On Markdown writes, unsupported syntax — raw HTML blocks/tags, Markdown
+    images `![alt](url)` (use Obsidian import or attachment upload for assets),
+    footnotes (`[^1]`), reference-style links (`[text][id]`), definition lists,
+    setext headings, nested sublists (flattened to list items), math blocks
+    (`$$...$$`), and wiki-links (`[[Page]]`) — becomes plain paragraphs or
+    readable text rather than failing. Links with unsafe schemes such as
+    `javascript:` or `data:` keep their readable label as plain text without a
+    link mark.
+  - On `get_object` with `format: "markdown"`, Aurora-specific or unknown rich
+    nodes (such as callouts, columns, toggles, math/diagram blocks, or custom
+    embeds) fall back to their readable text; images and attachments render as
+    standard Markdown image/link syntax when a URL is present; non-editor
+    structured objects (`artifact`, `presentation`) keep their safe summary.
+  - `append_block` and `append_to_daily_note` preserve all existing rich or
+    unsupported blocks in the document untouched and refuse to modify
+    end-to-end encrypted content or non-document content (`artifact`,
+    `presentation`, `canvas`).
 
 ## Safer workflow recipes
 
@@ -228,8 +276,9 @@ Tool annotations mark every tool that replaces or removes data with
 object ID rewrites its content and property values, and a type update can
 rename a type or clear its icon or colour.
 Clients that confirm destructive calls ask before these run. Tools that only add
-(`create_object`, `create_task`, `create_artifact`, `create_presentation`,
-`create_canvas`, `append_block`, `restore_object`,
+(`create_object`, `create_task`, `quick_add_task`, `create_tasks`,
+`create_artifact`, `create_presentation`,
+`create_canvas`, `append_block`, `append_to_daily_note`, `restore_object`,
 `import_obsidian_vault`) are not marked destructive. `openWorldHint` is `false` for every tool, since each one works on
 the person's own workspace or local vault.
 

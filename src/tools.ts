@@ -11,6 +11,7 @@ import {
   getContent,
   setContent,
   appendContentText,
+  appendContentNodes,
   listProperties,
   listMembers,
   readTaskLists,
@@ -103,6 +104,14 @@ import {
 } from './visualAuthoring.js'
 import { ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
 import { emitDiagnosticLog } from './diagnostics.js'
+import { markdownToTipTapDoc, readContentFormat, type ContentFormat } from './markdown.js'
+import {
+  executeAppendToDailyNote,
+  executeCreateTasks,
+  executeQuickAddTask,
+  formatQuickCaptureResult,
+  type QuickCaptureToolResult,
+} from './quickCapture.js'
 import { isHiddenSystemObjectType, uncreatableObjectTypeReason } from './objectTypes.js'
 import { getProjectContext, listProjectChanges } from './projectContext.js'
 import {
@@ -302,6 +311,7 @@ export type ToolResult =
     }
   | ({ type: 'project_context' } & ProjectContextResult)
   | ({ type: 'project_changes' } & ProjectChangesResult)
+  | QuickCaptureToolResult
   | { type: 'no_op'; message: string }
   | ToolErrorResult
 
@@ -536,7 +546,7 @@ async function runEditSteps(id: string, workspaceId: string, steps: Array<{ fiel
  * only that property), the read starts over. The revision then never vouches
  * for a value the caller was not shown.
  */
-async function readConsistently(id: string, workspaceId: string, options: { content: boolean }): Promise<
+async function readConsistently(id: string, workspaceId: string, options: { content: boolean; format?: ContentFormat }): Promise<
   | { obj: AuroraObjectRecord; properties: AuroraPropertyRecord[]; content: Awaited<ReturnType<typeof getContent>> | null; revision: string }
   | 'not_found'
   | 'unstable'
@@ -545,7 +555,7 @@ async function readConsistently(id: string, workspaceId: string, options: { cont
   let obj = await getObject(id, workspaceId)
   if (!obj) return 'not_found'
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const content = options.content ? await getContent(id, workspaceId) : null
+    const content = options.content ? await getContent(id, workspaceId, { format: options.format }) : null
     const properties = await listProperties([id], workspaceId)
     const again = await getObject(id, workspaceId)
     if (!again) return 'not_found'
@@ -609,22 +619,36 @@ type ContentReplacementSummary = {
 }
 
 /** What replacing `current` with `text` would change, without writing it (#51). */
-function contentReplacementSummary(current: Record<string, unknown> | null, text: string): ContentReplacementSummary {
+function contentReplacementSummary(
+  current: Record<string, unknown> | null,
+  text: string,
+  format: ContentFormat = 'text',
+  replacementDoc?: Record<string, unknown>,
+): ContentReplacementSummary {
   const oldLines = documentLines(current)
-  const newLines = text.split('\n')
+  const newLines = format === 'markdown' && replacementDoc
+    ? documentLines(replacementDoc)
+    : text.split('\n')
   const changed: Array<{ line: number; old: string | null; new: string | null }> = []
   for (let index = 0; index < Math.max(oldLines.length, newLines.length) && changed.length < DRY_RUN_CHANGED_LINES; index++) {
     const before = oldLines[index] ?? null
     const after = newLines[index] ?? null
     if (before !== after) changed.push({ line: index + 1, old: before, new: after })
   }
+  const currentFormatting = replacedFormatting(current)
+  const droppedFormatting = format === 'markdown' && replacementDoc
+    ? (() => {
+        const kept = new Set(replacedFormatting(replacementDoc))
+        return currentFormatting.filter((entry) => !kept.has(entry))
+      })()
+    : currentFormatting
   return {
     old_blocks: oldLines.length,
     new_blocks: newLines.length,
     old_chars: oldLines.join('\n').length,
     new_chars: text.length,
     first_changed_lines: changed,
-    replaced_formatting: replacedFormatting(current),
+    replaced_formatting: droppedFormatting,
   }
 }
 
@@ -1054,7 +1078,8 @@ async function executeToolCallUnsafe(
 
       case 'get_object': {
         const id = String(input['id'] ?? '')
-        const read = await readConsistently(id, workspaceId, { content: true })
+        const format = readContentFormat(input)
+        const read = await readConsistently(id, workspaceId, { content: true, format })
         if (read === 'not_found') return notFound(`Object ${id} not found in this workspace`)
         if (read === 'unstable') return unstableRead(id)
         const { obj, properties: rawProps } = read
@@ -1870,6 +1895,12 @@ async function executeToolCallUnsafe(
         return { type: 'task_created', id: obj.id, title, status: patch.status ?? null, task_list_name: taskListName }
       }
 
+      case 'quick_add_task':
+        return executeQuickAddTask(input, workspaceId, options)
+
+      case 'create_tasks':
+        return executeCreateTasks(input, workspaceId)
+
       case 'update_task': {
         const id = readString(input['id'])
         if (!id) return invalidInput('Task ID is required')
@@ -1975,6 +2006,7 @@ async function executeToolCallUnsafe(
       case 'update_object': {
         const id = readString(input['id'])
         if (!id) return invalidInput('Object ID is required')
+        const format = readContentFormat(input)
         const expectedUpdatedAt = readExpectedUpdatedAt(input)
         if (isErrorResult(expectedUpdatedAt)) return expectedUpdatedAt
         const dryRun = readDryRun(input)
@@ -1994,6 +2026,9 @@ async function executeToolCallUnsafe(
         if ('title' in input && !title) return invalidInput('Object title cannot be empty')
         const text = hasContentUpdate ? readString(input['text'] ?? input['content']) : undefined
         if (hasContentUpdate && !text) return invalidInput('Object content cannot be empty')
+        const nextDoc = text != null
+          ? (format === 'markdown' ? markdownToTipTapDoc(text).document : textToTipTapDoc(text))
+          : undefined
 
         // The row the content write replaces is read before the check, so a later change fails its guard.
         const contentRow = expectedUpdatedAt !== undefined && hasContentUpdate ? await readContentRow(id, workspaceId) : undefined
@@ -2004,7 +2039,7 @@ async function executeToolCallUnsafe(
             type: 'dry_run',
             id,
             ...(title ? { title: { old: obj.title, new: title } } : {}),
-            ...(text ? { content: contentReplacementSummary(await getContentJson(id, workspaceId), text) } : {}),
+            ...(text ? { content: contentReplacementSummary(await getContentJson(id, workspaceId), text, format, nextDoc) } : {}),
           }
         }
 
@@ -2015,9 +2050,9 @@ async function executeToolCallUnsafe(
             fields: ['title'],
             write: () => updateObjectTitle(id, title, workspaceId, objectUpdatedAt === undefined ? {} : { expectedObjectUpdatedAt: objectUpdatedAt }),
           }] : []),
-          ...(text ? [{
+          ...(nextDoc ? [{
             fields: ['content'],
-            write: () => setContent(id, workspaceId, textToTipTapDoc(text), contentRow === undefined ? {} : { expectedContent: contentRow }),
+            write: () => setContent(id, workspaceId, nextDoc, contentRow === undefined ? {} : { expectedContent: contentRow }),
           }] : []),
         ])
 
@@ -2029,19 +2064,19 @@ async function executeToolCallUnsafe(
       case 'set_content': {
         const id = String(input['id'] ?? '')
         const text = String(input['text'] ?? '')
+        const format = readContentFormat(input)
         const expectedUpdatedAt = readExpectedUpdatedAt(input)
         if (isErrorResult(expectedUpdatedAt)) return expectedUpdatedAt
         const dryRun = readDryRun(input)
         if (isErrorResult(dryRun)) return dryRun
+        const doc = format === 'markdown' ? markdownToTipTapDoc(text).document : textToTipTapDoc(text)
         const contentRow = expectedUpdatedAt !== undefined ? await readContentRow(id, workspaceId) : undefined
         if (expectedUpdatedAt !== undefined) await assertObjectRevision(id, workspaceId, expectedUpdatedAt)
         if (dryRun) {
           const current = await getContentJson(id, workspaceId)
           if (current === null && !await getObject(id, workspaceId)) return notFound(`Object ${id} not found in this workspace`)
-          return { type: 'dry_run', id, content: contentReplacementSummary(current, text) }
+          return { type: 'dry_run', id, content: contentReplacementSummary(current, text, format, doc) }
         }
-        // Build a minimal TipTap document from plain text
-        const doc = textToTipTapDoc(text)
         await runEditSteps(id, workspaceId, [{
           fields: ['content'],
           write: () => setContent(id, workspaceId, doc, contentRow === undefined ? {} : { expectedContent: contentRow }),
@@ -2052,11 +2087,19 @@ async function executeToolCallUnsafe(
       case 'append_block': {
         const id = readString(input['id'])
         const text = readString(input['text'] ?? input['content'])
+        const format = readContentFormat(input)
         if (!id) return invalidInput('Object ID is required')
         if (!text) return invalidInput('Text is required')
-        await appendContentText(id, workspaceId, text)
+        if (format === 'markdown') {
+          await appendContentNodes(id, workspaceId, markdownToTipTapDoc(text).document.content)
+        } else {
+          await appendContentText(id, workspaceId, text)
+        }
         return { type: 'content_appended', id }
       }
+
+      case 'append_to_daily_note':
+        return executeAppendToDailyNote(input, workspaceId, options)
 
       case 'delete_object': {
         const id = String(input['id'] ?? '')
@@ -2537,6 +2580,11 @@ export function formatToolResult(result: ToolResult): string {
         `Has more: ${result.hasMore}`,
       ].join('\n')
     }
+    case 'task_quick_added':
+    case 'quick_add_preview':
+    case 'tasks_created':
+    case 'daily_note_appended':
+      return formatQuickCaptureResult(result)
     case 'no_op':
       return result.message
     case 'error':
@@ -2548,6 +2596,6 @@ export function toMcpToolCallResult(result: ToolResult): McpToolCallResult {
   return {
     content: [{ type: 'text', text: formatToolResult(result) }],
     structuredContent: result,
-    isError: result.type === 'error',
+    isError: result.type === 'error' || (result.type === 'tasks_created' && !result.written),
   }
 }

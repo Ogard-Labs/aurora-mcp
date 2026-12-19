@@ -13,6 +13,8 @@ type JsonSchema = {
   description?: string
   minimum?: number
   maximum?: number
+  minItems?: number
+  maxItems?: number
   properties?: Record<string, JsonSchema>
   required?: string[]
   items?: JsonSchema
@@ -117,11 +119,14 @@ const TOOL_EFFECTS: Readonly<Record<string, McpToolEffect>> = {
   get_obsidian_import_status: 'read',
   create_object: 'write',
   create_task: 'write',
+  quick_add_task: 'write',
+  create_tasks: 'write',
   update_task: 'write',
   update_object_title: 'write',
   update_object: 'write',
   set_content: 'write',
   append_block: 'write',
+  append_to_daily_note: 'write',
   set_property: 'write',
   delete_object: 'write',
   restore_object: 'write',
@@ -223,6 +228,68 @@ const EXPECTED_UPDATED_AT_INPUT: JsonSchema = {
 const DRY_RUN_INPUT: JsonSchema = {
   type: 'boolean',
   description: 'Optional. When true, nothing is written; the result shows what would change.',
+}
+
+const CONTENT_FORMAT_INPUT: JsonSchema = {
+  type: 'string',
+  enum: ['text', 'markdown'],
+  description: 'Optional. "text" (default, plain paragraphs) or "markdown" (converted to Aurora blocks; unsupported elements become plain paragraphs).',
+}
+
+const QUICK_ADD_PARSED_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    title: stringSchema,
+    due_date: nullableStringSchema,
+    priority: nullableStringSchema,
+    status: nullableStringSchema,
+    task_list: {
+      type: ['object', 'null'],
+      properties: { id: stringSchema, name: stringSchema },
+      required: ['id', 'name'],
+      additionalProperties: false,
+    },
+    assignees: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { id: stringSchema, name: nullableStringSchema },
+        required: ['id', 'name'],
+        additionalProperties: false,
+      },
+    },
+    labels: { type: 'array', items: stringSchema },
+    tokens: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['date', 'time', 'tag', 'assignee', 'priority', 'list', 'status'] },
+          text: stringSchema,
+          value: stringSchema,
+        },
+        required: ['kind', 'text', 'value'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['title', 'due_date', 'priority', 'status', 'task_list', 'assignees', 'labels', 'tokens'],
+  additionalProperties: false,
+}
+
+const TASK_BATCH_ITEM_RESULT_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    index: { type: 'integer', minimum: 0 },
+    title: nullableStringSchema,
+    status: { type: 'string', enum: ['created', 'error', 'skipped'] },
+    id: nullableStringSchema,
+    task_status: nullableStringSchema,
+    task_list_name: nullableStringSchema,
+    error: nullableStringSchema,
+  },
+  required: ['index', 'title', 'status', 'id', 'task_status', 'task_list_name', 'error'],
+  additionalProperties: false,
 }
 
 const OBJECT_SUMMARY_SCHEMA: JsonObjectSchema = {
@@ -939,6 +1006,26 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
     status: nullableStringSchema,
     task_list_name: nullableStringSchema,
   }, ['id', 'title', 'status', 'task_list_name'])],
+  quick_add_task: [
+    resultSchema('task_quick_added', {
+      id: stringSchema,
+      title: stringSchema,
+      status: nullableStringSchema,
+      task_list_name: nullableStringSchema,
+      parsed: QUICK_ADD_PARSED_SCHEMA,
+      note: stringSchema,
+    }, ['id', 'title', 'status', 'task_list_name', 'parsed']),
+    resultSchema('quick_add_preview', {
+      parsed: QUICK_ADD_PARSED_SCHEMA,
+      note: stringSchema,
+    }, ['parsed']),
+  ],
+  create_tasks: [resultSchema('tasks_created', {
+    written: { type: 'boolean' },
+    created_count: { type: 'integer', minimum: 0 },
+    error_count: { type: 'integer', minimum: 0 },
+    results: { type: 'array', items: TASK_BATCH_ITEM_RESULT_SCHEMA },
+  }, ['written', 'created_count', 'error_count', 'results'])],
   update_task: [resultSchema('task_updated', {
     id: stringSchema,
     title: stringSchema,
@@ -959,6 +1046,12 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   ],
   set_content: [resultSchema('content_set', { id: stringSchema }, ['id']), DRY_RUN_SCHEMA],
   append_block: [resultSchema('content_appended', { id: stringSchema }, ['id'])],
+  append_to_daily_note: [resultSchema('daily_note_appended', {
+    id: stringSchema,
+    date: stringSchema,
+    object_type: stringSchema,
+    created: { type: 'boolean' },
+  }, ['id', 'date', 'object_type', 'created'])],
   set_property: [resultSchema('property_set', {
     objectId: stringSchema,
     key: stringSchema,
@@ -969,7 +1062,7 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
 }
 
 const NON_IDEMPOTENT_TOOLS = new Set([
-  'schedule_task_block', 'create_object', 'create_task', 'append_block',
+  'schedule_task_block', 'create_object', 'create_task', 'quick_add_task', 'create_tasks', 'append_block', 'append_to_daily_note',
   'create_template', 'create_from_template', 'import_obsidian_vault',
   'create_artifact', 'create_presentation', 'update_presentation', 'create_canvas',
 ])
@@ -1093,11 +1186,12 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'get_object',
-    description: 'Get the content, details, and properties of a specific object by its ID.',
+    description: 'Get the content, details, and properties of a specific object by its ID. Pass format: "markdown" to read editor content as Markdown instead of plain text.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
+        format: { type: 'string', enum: ['text', 'markdown'], description: 'Output format for content: "text" (default, plain text) or "markdown".' },
       },
       required: ['id'],
     },
@@ -1686,6 +1780,50 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
     },
   },
   {
+    name: 'quick_add_task',
+    description: 'Create a task from a one-line quick-add string using Aurora\'s grammar (dates, times, #tags, @assignee, !priority, /list, *status) in English or Norwegian. Resolves lists, assignees, and statuses like create_task. Pass dry_run: true to inspect parsed fields without creating a task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'One-line quick-add text, e.g. "Call the plumber tomorrow 3pm #leak @kari !2 /Home *in progress"' },
+        time_zone: { type: 'string', description: 'Optional IANA time zone (e.g. "Europe/Oslo", "America/New_York") for resolving relative dates and times.' },
+        language: { type: 'string', enum: ['en', 'nb'], description: 'Language for date/time words: "en" (default) or "nb" (Norwegian Bokmål).' },
+        dry_run: { type: 'boolean', description: 'Optional. When true, parses the input and returns resolved fields without writing.' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'create_tasks',
+    description: 'Create up to 25 tasks in one call. Prevalidates every item before writing anything: if any item is invalid, nothing is written and every item is reported in results.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 25,
+          description: 'Ordered list of 1 to 25 task definitions to create.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Task title' },
+              status: { type: 'string', description: 'Task status from list_task_statuses. Unknown statuses are rejected.' },
+              priority: { type: 'string', description: 'Priority: Low, Medium, High, or Urgent' },
+              due_date: { type: 'string', description: 'Due date in ISO 8601 (e.g. 2026-04-15 or 2026-04-15T22:00)' },
+              assignees: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Assignee names, emails, or user IDs (array or comma-separated).' },
+              task_list: { type: 'string', description: 'Task list name or ID.' },
+              labels: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Labels/tags (array or comma-separated).' },
+              description: { type: 'string', description: 'Task description.' },
+            },
+            required: ['title'],
+          },
+        },
+      },
+      required: ['items'],
+    },
+  },
+  {
     name: 'update_task',
     description: 'Update an existing task. Only provided fields are changed. Empty strings/arrays clear optional fields. Completing a recurring task creates its next occurrence and reports it in next_occurrence.',
     inputSchema: {
@@ -1719,14 +1857,15 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'update_object',
-    description: 'Update an existing object title and/or replace its plain-text content.',
+    description: 'Update an existing object title and/or replace its content (plain text by default, or Markdown with format: "markdown").',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
         title: { type: 'string', description: 'Optional new title' },
-        text: { type: 'string', description: 'Optional plain text content to replace the existing content' },
+        text: { type: 'string', description: 'Optional text or Markdown content to replace the existing content' },
         content: { type: 'string', description: 'Alias for text' },
+        format: CONTENT_FORMAT_INPUT,
         expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
         dry_run: DRY_RUN_INPUT,
       },
@@ -1735,12 +1874,13 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'set_content',
-    description: 'Set the text content of an object. The text is converted to a structured document format.',
+    description: 'Set the content of an object from plain text (default) or Markdown (format: "markdown").',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
-        text: { type: 'string', description: 'Plain text content (newlines become paragraphs)' },
+        text: { type: 'string', description: 'Plain text (newlines become paragraphs) or Markdown when format is "markdown"' },
+        format: CONTENT_FORMAT_INPUT,
         expected_updated_at: EXPECTED_UPDATED_AT_INPUT,
         dry_run: DRY_RUN_INPUT,
       },
@@ -1749,15 +1889,30 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'append_block',
-    description: 'Append plain text to the end of an object as one or more paragraph blocks.',
+    description: 'Append plain text (default) or Markdown blocks (format: "markdown") to the end of an object without replacing existing blocks.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
-        text: { type: 'string', description: 'Plain text to append (newlines become paragraphs)' },
+        text: { type: 'string', description: 'Plain text (newlines become paragraphs) or Markdown when format is "markdown"' },
         content: { type: 'string', description: 'Alias for text' },
+        format: CONTENT_FORMAT_INPUT,
       },
       required: ['id', 'text'],
+    },
+  },
+  {
+    name: 'append_to_daily_note',
+    description: 'Find or create the daily note for a date (default today in time_zone) using Aurora\'s daily-note identity (YYYY-MM-DD title, type "daily" or legacy "note") and append paragraphs or Markdown blocks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to append to the daily note (newlines become paragraphs, or structured blocks when format is "markdown").' },
+        date: { type: 'string', description: 'Optional date formatted YYYY-MM-DD. Defaults to today in time_zone (or the server local time zone).' },
+        time_zone: { type: 'string', description: 'Optional IANA time zone (e.g. "Europe/Oslo") used when date is omitted.' },
+        format: CONTENT_FORMAT_INPUT,
+      },
+      required: ['text'],
     },
   },
   {
@@ -1853,14 +2008,14 @@ export function getMcpToolCoverageAudit(): McpToolCoverageAudit {
         id: 'tasks',
         label: 'Task triage and planning',
         status: 'covered',
-        implementedTools: ['list_task_lists', 'list_task_statuses', 'list_tasks', 'get_task', 'create_task', 'update_task'],
+        implementedTools: ['list_task_lists', 'list_task_statuses', 'list_tasks', 'get_task', 'create_task', 'quick_add_task', 'create_tasks', 'update_task'],
         missingTools: [],
       },
       {
         id: 'objects',
         label: 'Object CRUD',
         status: 'covered',
-        implementedTools: ['search_objects', 'list_objects', 'list_recent', 'create_object', 'update_object', 'append_block', 'delete_object', 'restore_object'],
+        implementedTools: ['search_objects', 'list_objects', 'list_recent', 'create_object', 'update_object', 'append_block', 'append_to_daily_note', 'delete_object', 'restore_object'],
         missingTools: [],
       },
       {

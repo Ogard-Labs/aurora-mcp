@@ -46,6 +46,7 @@ export const TOOL_TOOLSETS: Readonly<Record<string, ToolsetName>> = {
   update_object_title: 'core',
   set_content: 'core',
   append_block: 'core',
+  append_to_daily_note: 'core',
   set_property: 'core',
   delete_object: 'core',
   restore_object: 'core',
@@ -56,6 +57,8 @@ export const TOOL_TOOLSETS: Readonly<Record<string, ToolsetName>> = {
   list_tasks: 'tasks',
   get_task: 'tasks',
   create_task: 'tasks',
+  quick_add_task: 'tasks',
+  create_tasks: 'tasks',
   update_task: 'tasks',
 
   // planning: week planning and canvas boards

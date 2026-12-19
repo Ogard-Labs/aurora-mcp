@@ -7,7 +7,18 @@
  */
 import type { AuroraConnectionContext, ContentReadResult, GrantedWorkspace } from './contracts.js'
 import { AuroraApiError, ToolConflictError, ToolInputError, ToolNotFoundError } from './errors.js'
-import { auroraRoute, E2EE_MARKER, TASK_LIST_OBJECT_TYPE, TASK_LIST_PROPERTY_KEYS as LIST_KEYS, TASK_PROPERTY_KEYS as KEYS } from './auroraContract.js'
+import {
+  auroraRoute,
+  DAILY_NOTE_COMPAT_OBJECT_TYPES,
+  DAILY_NOTE_ICON,
+  DAILY_NOTE_OBJECT_TYPE,
+  E2EE_MARKER,
+  TASK_LIST_OBJECT_TYPE,
+  TASK_LIST_PROPERTY_KEYS as LIST_KEYS,
+  TASK_PROPERTY_KEYS as KEYS,
+} from './auroraContract.js'
+import { appendBlocksToDocument, selectDailyNoteCandidate } from './dailyNotes.js'
+import { tipTapDocToMarkdown, type ContentFormat } from './markdown.js'
 import { emitDiagnosticLog, recordHttpRequestDiagnostic, sanitizeRequestPath } from './diagnostics.js'
 import {
   executeWithRetry,
@@ -449,6 +460,45 @@ export async function createAuroraObjectStable(
   return createObject(workspaceId, input.type, input.title, {
     id: input.id, icon: input.icon, parentId: input.parentId, isTemplate: input.isTemplate,
   })
+}
+
+const DAILY_NOTE_LOOKUP_PAGE_LIMIT = 5
+
+/**
+ * Find an existing daily note for `dateKey` (`YYYY-MM-DD`) using Aurora's exact
+ * identity rule: non-deleted, non-template `daily` or `note` object in
+ * `workspaceId` with `title === dateKey`, preferring `daily` over `note`.
+ */
+export async function findDailyNote(
+  workspaceId: string,
+  dateKey: string,
+): Promise<AuroraObjectRecord | null> {
+  const client = getAuroraClient()
+  const filter = client.filter(
+    'workspace_id = {:wid} && title = {:title} && is_deleted = false && is_template = false && (type = {:daily} || type = {:note})',
+    {
+      wid: workspaceId,
+      title: dateKey,
+      daily: DAILY_NOTE_COMPAT_OBJECT_TYPES[0],
+      note: DAILY_NOTE_COMPAT_OBJECT_TYPES[1],
+    },
+  )
+  const candidates: AuroraObjectRecord[] = []
+  for (let page = 1; page <= DAILY_NOTE_LOOKUP_PAGE_LIMIT; page += 1) {
+    const result = await client.collection('objects').listPage({ filter, sort: 'created_at', page, perPage: 50 })
+    const mapped = result.items.map(mapObject)
+    if (mapped.some((record) => record.workspace_id !== workspaceId)) {
+      throw new Error('Daily note lookup returned a foreign workspace record')
+    }
+    candidates.push(...mapped)
+    if (!result.totalPages || page >= result.totalPages) break
+  }
+  return selectDailyNoteCandidate(candidates, workspaceId, dateKey)
+}
+
+/** Create a new daily note matching Aurora's `getDailyNote` shape (`type: 'daily'`, `icon: '📅'`). */
+export async function createDailyNote(workspaceId: string, dateKey: string): Promise<AuroraObjectRecord> {
+  return createObject(workspaceId, DAILY_NOTE_OBJECT_TYPE, dateKey, { icon: DAILY_NOTE_ICON })
 }
 
 // ── Custom object types and templates ───────────────────────────────────────
@@ -897,7 +947,11 @@ function isE2eeEncryptedPayload(json: unknown): boolean {
  *   - `permission_denied` — the token lacks `read:content` scope
  *   - `available` — content was read successfully
  */
-export async function getContent(objectId: string, workspaceId: string): Promise<ContentReadResult> {
+export async function getContent(
+  objectId: string,
+  workspaceId: string,
+  options: { format?: ContentFormat } = {},
+): Promise<ContentReadResult> {
   try {
     // Verify object belongs to workspace
     const obj = await getObject(objectId, workspaceId)
@@ -923,7 +977,11 @@ export async function getContent(objectId: string, workspaceId: string): Promise
       })
       return { availability: 'encrypted_locked', text: null }
     }
-    const text = extractTextFromDoc(typeof json === 'string' ? JSON.parse(json) : json)
+    const parsed = (typeof json === 'string' ? JSON.parse(json) : json) as Record<string, unknown>
+    const format = options.format ?? 'text'
+    const text = format === 'markdown' && parsed['type'] !== 'artifact' && parsed['type'] !== 'presentation'
+      ? tipTapDocToMarkdown(parsed)
+      : extractTextFromDoc(parsed)
     return text.trim()
       ? { availability: 'available', text }
       : { availability: 'empty', text: null }
@@ -939,8 +997,17 @@ export async function getContent(objectId: string, workspaceId: string): Promise
 }
 
 export async function getContentJson(objectId: string, workspaceId: string): Promise<Record<string, unknown> | null> {
+  return (await readContentSnapshot(objectId, workspaceId)).document
+}
+
+// Keep the payload and its revision together so an append cannot replace a
+// concurrent edit, even if that edit lands between the read and the write.
+async function readContentSnapshot(objectId: string, workspaceId: string): Promise<{
+  document: Record<string, unknown> | null
+  revision: GuardedRow
+}> {
   const obj = await getObject(objectId, workspaceId)
-  if (!obj) return null
+  if (!obj) return { document: null, revision: null }
 
   const client = getAuroraClient()
   const records = await client.collection('content').listPage({
@@ -949,16 +1016,15 @@ export async function getContentJson(objectId: string, workspaceId: string): Pro
     perPage: 1,
   })
   const r = records.items[0]
-  if (!r) return null
+  if (!r) return { document: null, revision: null }
+  const revision = { id: String(r.id), updated_at: String(r['updated_at'] ?? '') }
   const json = r['content_json']
-  if (!json) return null
+  if (!json) return { document: null, revision }
   if (isE2eeEncryptedPayload(json)) {
     throw new ToolInputError('Object content is end-to-end encrypted and cannot be modified by the MCP server')
   }
-  if (typeof json === 'string') {
-    return JSON.parse(json) as Record<string, unknown>
-  }
-  return json as Record<string, unknown>
+  const document = typeof json === 'string' ? JSON.parse(json) : json
+  return { document: document as Record<string, unknown>, revision }
 }
 
 export async function searchWorkspaceKnowledgeServer(
@@ -1180,6 +1246,17 @@ export async function appendContentText(objectId: string, workspaceId: string, t
     type: 'doc',
     content: [...currentContent, ...appended],
   })
+}
+
+export async function appendContentNodes(
+  objectId: string,
+  workspaceId: string,
+  nodes: readonly Record<string, unknown>[],
+  options: { trimTrailingEmptyParagraph?: boolean } = {},
+): Promise<void> {
+  const { document, revision } = await readContentSnapshot(objectId, workspaceId)
+  const nextDoc = appendBlocksToDocument(document, nodes, options)
+  await setContent(objectId, workspaceId, nextDoc, { expectedContent: revision })
 }
 
 // ── Properties (parameterized queries) ───────────────────────────────────────
