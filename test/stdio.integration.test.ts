@@ -480,7 +480,17 @@ test('stdio enforces AURORA_MCP_TOOLSETS and AURORA_MCP_READ_ONLY on tools/list 
     const listed = await client.listTools()
     assert.deepEqual(
       listed.tools.map((tool) => tool.name).sort(),
-      ['get_project_context', 'list_project_changes', 'wiki_get_page', 'wiki_recent', 'wiki_related', 'wiki_search'],
+      [
+        'get_project_context',
+        'list_backlinks',
+        'list_comments',
+        'list_project_changes',
+        'wiki_get_page',
+        'wiki_health',
+        'wiki_recent',
+        'wiki_related',
+        'wiki_search',
+      ],
     )
 
     const allowed = await client.callTool({
