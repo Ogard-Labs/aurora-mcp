@@ -7,8 +7,12 @@
  */
 import {
   listVisibleObjects,
+  listVisibleObjectsPage,
+  listObjectsByIds,
   getObject,
-  getContent,
+  getFullContent,
+  listContentRecords,
+  listCommentsForObject,
   setContent,
   appendContentText,
   appendContentNodes,
@@ -28,6 +32,8 @@ import {
   taskPatchRefusal,
   updateTaskProps,
   getObjectE2eeStatus,
+  getWorkspaceKnowledgeHealthServer,
+  reindexWorkspaceKnowledgeServer,
   getWorkspaceKnowledgeObjectServer,
   listWorkspaceRecentKnowledgeServer,
   listWorkspaceRelatedKnowledgeServer,
@@ -38,7 +44,6 @@ import {
   createPlanningTimeBlock,
   readCanvasContent,
   searchWorkspaceKnowledgeServer,
-  searchObjectsPage,
   listAuroraObjectTypes,
   createAuroraObjectType,
   updateAuroraObjectType,
@@ -53,8 +58,52 @@ import type {
   AuroraWorkspaceMember,
   AuroraTaskList,
   AuroraTaskProps,
+  FullContentReadResult,
+  WorkspaceKnowledgeAvailability,
   WorkspaceKnowledgeSource,
 } from './auroraClient.js'
+import {
+  DEFAULT_GET_OBJECT_MAX_CHARS,
+  MAX_GET_OBJECT_MAX_CHARS,
+  MAX_GET_OBJECT_OFFSET,
+  decodePageCursor,
+  extractSectionFromDoc,
+  formatCursorFooter,
+  formatTruncationFooter,
+  paginateSnapshotItems,
+  parseGetObjectFields,
+  queryFingerprint,
+  sliceBoundedText,
+  type GetObjectField,
+  type PageCursorPayload,
+} from './pagination.js'
+import {
+  buildKnowledgeHealthAdvice,
+  buildStaleKnowledgeNote,
+  formatKnowledgeHealthText,
+  formatKnowledgeReindexText,
+  summarizeKnowledgeHealth,
+  type KnowledgeHealthAdvice,
+  type WorkspaceKnowledgeHealth,
+} from './wikiHealth.js'
+import {
+  buildMcpComments,
+  buildSavedViewRow,
+  evaluateSavedViewCandidate,
+  extractBacklinkSnippet,
+  formatBacklinksText,
+  formatCommentsText,
+  formatSavedViewRowsText,
+  formatSavedViewsText,
+  parseSavedViewsFromObject,
+  sortSavedViewCandidates,
+  toSavedViewSummary,
+  type McpBacklinkItem,
+  type McpCommentItem,
+  type ParsedSavedView,
+  type SavedViewRow,
+  type SavedViewSummary,
+} from './readContext.js'
 import { buildWeekPlan, normalizeCanvasContent } from './planningTools.js'
 import {
   isCompletedTaskStatus,
@@ -104,7 +153,7 @@ import {
 } from './visualAuthoring.js'
 import { ToolConflictError, ToolInputError, toSafeToolError } from './errors.js'
 import { emitDiagnosticLog } from './diagnostics.js'
-import { markdownToTipTapDoc, readContentFormat, type ContentFormat } from './markdown.js'
+import { markdownToTipTapDoc, readContentFormat, tipTapDocToMarkdown, type ContentFormat } from './markdown.js'
 import {
   executeAppendToDailyNote,
   executeCreateTasks,
@@ -172,17 +221,29 @@ import type {
 
 export type ToolResult =
   | { type: 'workspaces'; workspaces: GrantedWorkspace[] }
-  | { type: 'objects'; objects: { id: string; title: string | null; type: string; icon: string | null }[] }
+  | {
+      type: 'objects'
+      objects: { id: string; title: string | null; type: string; icon: string | null }[]
+      next_cursor: string | null
+      remaining?: number
+      note?: string
+    }
   | {
       type: 'object'
       object: { id: string; title: string | null; type: string; icon: string | null }
       /** The object's revision (#51): pass it back as `expected_updated_at`. */
       updated_at: string
-      availability: Availability
-      content: string | null
-      properties: Record<string, string>
-      computed_properties: Record<string, McpComputedPropertyUnavailable>
-      computed_properties_status: 'complete' | 'unavailable'
+      availability?: Availability
+      content?: string | null
+      total_chars?: number
+      truncated?: boolean
+      offset?: number
+      next_offset?: number | null
+      section?: string
+      fields?: GetObjectField[]
+      properties?: Record<string, string>
+      computed_properties?: Record<string, McpComputedPropertyUnavailable>
+      computed_properties_status?: 'complete' | 'unavailable'
     }
   | { type: 'created'; id: string; title: string }
   | { type: 'task_created'; id: string; title: string; status: string | null; task_list_name: string | null }
@@ -209,7 +270,65 @@ export type ToolResult =
     }
   | { type: 'content_appended'; id: string }
   | { type: 'property_set'; objectId: string; key: string; value: string }
-  | { type: 'knowledge_sources'; sources: WorkspaceKnowledgeSource[] }
+  | {
+      type: 'knowledge_sources'
+      sources: WorkspaceKnowledgeSource[]
+      next_cursor?: string | null
+      remaining?: number
+      note?: string
+    }
+  | {
+      type: 'knowledge_health'
+      health: WorkspaceKnowledgeHealth
+      advice: KnowledgeHealthAdvice[]
+      summary: string
+    }
+  | {
+      type: 'knowledge_reindex'
+      reindexed_count: number
+      failed_count: number
+      health: WorkspaceKnowledgeHealth
+      advice: KnowledgeHealthAdvice[]
+      summary: string
+    }
+  | {
+      type: 'backlinks'
+      target: { id: string; title: string | null; type: string }
+      availability: WorkspaceKnowledgeAvailability
+      backlinks: McpBacklinkItem[]
+      next_cursor: string | null
+      total: number
+      remaining?: number
+      note?: string
+    }
+  | {
+      type: 'comments'
+      object: { id: string; title: string | null; type: string }
+      comments: McpCommentItem[]
+      next_cursor: string | null
+      total: number
+      remaining?: number
+      note?: string
+    }
+  | {
+      type: 'saved_views'
+      views: SavedViewSummary[]
+      next_cursor: string | null
+      total: number
+      remaining?: number
+      note?: string
+    }
+  | {
+      type: 'saved_view_rows'
+      view: SavedViewSummary
+      availability: 'available' | 'encrypted_locked'
+      rows: SavedViewRow[]
+      next_cursor: string | null
+      total: number
+      remaining?: number
+      unevaluated_filters?: string[]
+      note?: string
+    }
   | { type: 'mcp_tool_coverage'; audit: McpToolCoverageAudit }
   | { type: 'mcp_workflow_recipes'; recipes: McpWorkflowRecipe[] }
   | { type: 'object_types'; object_types: ObjectTypeDef[] }
@@ -546,26 +665,104 @@ async function runEditSteps(id: string, workspaceId: string, steps: Array<{ fiel
  * only that property), the read starts over. The revision then never vouches
  * for a value the caller was not shown.
  */
-async function readConsistently(id: string, workspaceId: string, options: { content: boolean; format?: ContentFormat }): Promise<
-  | { obj: AuroraObjectRecord; properties: AuroraPropertyRecord[]; content: Awaited<ReturnType<typeof getContent>> | null; revision: string }
+async function readConsistently(
+  id: string,
+  workspaceId: string,
+  options: { content: boolean; properties?: boolean },
+): Promise<
+  | { obj: AuroraObjectRecord; properties: AuroraPropertyRecord[]; content: FullContentReadResult | null; revision: string }
   | 'not_found'
   | 'unstable'
 > {
+  const includeProperties = options.properties ?? true
   const snapshot = (rows: readonly AuroraPropertyRecord[]) => rows.map((row) => `${row.id}@${row.updated_at}`).sort().join('|')
   let obj = await getObject(id, workspaceId)
   if (!obj) return 'not_found'
+  if (!options.content && !includeProperties) {
+    return { obj, properties: [], content: null, revision: obj.updated_at }
+  }
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const content = options.content ? await getContent(id, workspaceId, { format: options.format }) : null
-    const properties = await listProperties([id], workspaceId)
+    const content = options.content ? await getFullContent(id, workspaceId) : null
+    const properties = includeProperties ? await listProperties([id], workspaceId) : []
     const again = await getObject(id, workspaceId)
     if (!again) return 'not_found'
-    const propertiesAgain = again.updated_at === obj.updated_at ? await listProperties([id], workspaceId) : null
-    if (propertiesAgain && snapshot(propertiesAgain) === snapshot(properties)) {
-      return { obj, properties, content, revision: objectRevision(obj.updated_at, properties) }
+    if (again.updated_at === obj.updated_at) {
+      if (!includeProperties) {
+        return { obj, properties: [], content, revision: obj.updated_at }
+      }
+      const propertiesAgain = await listProperties([id], workspaceId)
+      if (snapshot(propertiesAgain) === snapshot(properties)) {
+        return { obj, properties, content, revision: objectRevision(obj.updated_at, properties) }
+      }
     }
     obj = again
   }
   return 'unstable'
+}
+
+function readOptionalCursor(
+  input: Record<string, unknown>,
+  fingerprint: string,
+  sort: string,
+): { ok: true; cursor: PageCursorPayload | null } | { ok: false; error: ToolErrorResult } {
+  if (!Object.hasOwn(input, 'cursor') || input['cursor'] === undefined) {
+    return { ok: true, cursor: null }
+  }
+  const decoded = decodePageCursor(input['cursor'], fingerprint, sort)
+  if (!decoded) return { ok: false, error: invalidInput('cursor is invalid or does not match this query') }
+  return { ok: true, cursor: decoded }
+}
+
+/**
+ * Best-effort single-request knowledge health probe for `wiki_search` and
+ * `wiki_recent` (#54). Returns a short advisory note only when the index is
+ * stale or unavailable; never fails the caller if `/health` is unreachable.
+ */
+async function probeDegradedKnowledgeNote(workspaceId: string): Promise<string | undefined> {
+  try {
+    const health = await getWorkspaceKnowledgeHealthServer(workspaceId)
+    return buildStaleKnowledgeNote(health) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function loadWorkspaceSavedViews(
+  workspaceId: string,
+  options: { sourceKind?: 'database' | 'collection'; ownerObjectId?: string } = {},
+): Promise<{ views: ParsedSavedView[]; ownerNotFound?: string; invalidOwner?: string }> {
+  let owners: AuroraObjectRecord[]
+  if (options.ownerObjectId) {
+    const owner = await getObject(options.ownerObjectId, workspaceId)
+    if (!owner || owner.is_deleted) return { views: [], ownerNotFound: options.ownerObjectId }
+    if (owner.type !== 'database' && owner.type !== 'collection') {
+      return { views: [], invalidOwner: `${options.ownerObjectId} is not a database or collection` }
+    }
+    if (options.sourceKind && owner.type !== options.sourceKind) {
+      return { views: [], invalidOwner: `${options.ownerObjectId} is a ${owner.type}, not a ${options.sourceKind}` }
+    }
+    owners = [owner]
+  } else {
+    const [databases, collections] = await Promise.all([
+      !options.sourceKind || options.sourceKind === 'database'
+        ? listVisibleObjects(workspaceId, 'database', 200, { excludeTemplates: true })
+        : Promise.resolve([]),
+      !options.sourceKind || options.sourceKind === 'collection'
+        ? listVisibleObjects(workspaceId, 'collection', 200, { excludeTemplates: true })
+        : Promise.resolve([]),
+    ])
+    owners = [...databases, ...collections].filter((owner) => !owner.is_template)
+  }
+
+  if (owners.length === 0) return { views: [] }
+  const contentMap = await listContentRecords(owners.map((owner) => owner.id), workspaceId)
+  const views: ParsedSavedView[] = []
+  for (const owner of owners) {
+    const entry = contentMap.get(owner.id)
+    views.push(...parseSavedViewsFromObject(owner, entry?.doc ?? null, entry?.encrypted ?? false))
+  }
+  views.sort((left, right) => left.ownerObjectId.localeCompare(right.ownerObjectId) || left.id.localeCompare(right.id))
+  return { views }
 }
 
 function unstableRead(id: string): ToolErrorResult {
@@ -1003,8 +1200,11 @@ async function executeToolCallUnsafe(
         const typeFilter = input['type'] ? String(input['type']) : undefined
         const limit = readBoundedInteger(input, 'limit', { defaultValue: 10, min: 1, max: 50 })
         if (!limit.ok) return invalidInput(limit.message)
-        const sources = await searchObjectsPage(workspaceId, query, limit.value)
-        const matches = [...new Map(
+        const fingerprint = queryFingerprint(name, workspaceId, { query, type: typeFilter ?? null })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'relevance')
+        if (!cursorCheck.ok) return cursorCheck.error
+        const sources = await searchWorkspaceKnowledgeServer(workspaceId, query, 50)
+        const deduped = [...new Map(
           sources
             .filter((source) => !isHiddenSystemObjectType(source.objectType))
             .filter((source) => !typeFilter || source.objectType === typeFilter)
@@ -1013,33 +1213,48 @@ async function executeToolCallUnsafe(
               title: source.title,
               type: source.objectType,
               icon: source.icon,
+              updatedAt: source.updatedAt,
             }]),
-        ).values()].slice(0, limit.value)
-        return { type: 'objects', objects: matches }
+        ).values()]
+        const page = paginateSnapshotItems(deduped, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'relevance',
+          getUpdatedAt: (item) => item.updatedAt,
+        })
+        return {
+          type: 'objects',
+          objects: page.items.map(({ id, title, type, icon }) => ({ id, title, type, icon })),
+          next_cursor: page.nextCursor,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+        }
       }
 
-      case 'list_objects': {
-        const typeFilter = input['type'] ? String(input['type']) : undefined
-        const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
-        if (!limit.ok) return invalidInput(limit.message)
-        if (isHiddenSystemObjectType(typeFilter)) return invalidInput(`${typeFilter} objects are internal to Aurora and cannot be listed`)
-        const objects = await listVisibleObjects(workspaceId, typeFilter, limit.value, { excludeTemplates: true })
-        const results = objects
-          .filter((o) => !o.is_template)
-          .map((o) => ({ id: o.id, title: o.title, type: o.type, icon: o.icon }))
-        return { type: 'objects', objects: results }
-      }
-
+      case 'list_objects':
       case 'list_recent': {
         const typeFilter = input['type'] ? String(input['type']) : undefined
         const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
         if (!limit.ok) return invalidInput(limit.message)
         if (isHiddenSystemObjectType(typeFilter)) return invalidInput(`${typeFilter} objects are internal to Aurora and cannot be listed`)
-        const objects = await listVisibleObjects(workspaceId, typeFilter, limit.value, { excludeTemplates: true })
-        const results = objects
+        const fingerprint = queryFingerprint(name, workspaceId, { type: typeFilter ?? null })
+        const cursorCheck = readOptionalCursor(input, fingerprint, '-updated_at')
+        if (!cursorCheck.ok) return cursorCheck.error
+        const page = await listVisibleObjectsPage(workspaceId, typeFilter, limit.value, {
+          excludeTemplates: true,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: '-updated_at',
+        })
+        const results = page.items
           .filter((o) => !o.is_template)
           .map((o) => ({ id: o.id, title: o.title, type: o.type, icon: o.icon }))
-        return { type: 'objects', objects: results }
+        return {
+          type: 'objects',
+          objects: results,
+          next_cursor: page.nextCursor,
+          ...(page.remaining !== undefined && page.remaining > 0 ? { remaining: page.remaining } : {}),
+        }
       }
 
       case 'wiki_search': {
@@ -1047,8 +1262,27 @@ async function executeToolCallUnsafe(
         if (!query) return invalidInput('Query is required')
         const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
         if (!limit.ok) return invalidInput(limit.message)
-        const sources = await searchWorkspaceKnowledgeServer(workspaceId, query, limit.value)
-        return { type: 'knowledge_sources', sources }
+        const fingerprint = queryFingerprint('wiki_search', workspaceId, { query })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'relevance')
+        if (!cursorCheck.ok) return cursorCheck.error
+        const allSources = await searchWorkspaceKnowledgeServer(workspaceId, query, 50)
+        const page = paginateSnapshotItems(allSources, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'relevance',
+          getUpdatedAt: (source) => source.updatedAt,
+        })
+        const note = !cursorCheck.cursor && page.items.length <= 2
+          ? await probeDegradedKnowledgeNote(workspaceId)
+          : undefined
+        return {
+          type: 'knowledge_sources',
+          sources: page.items,
+          next_cursor: page.nextCursor,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          ...(note ? { note } : {}),
+        }
       }
 
       case 'wiki_get_page': {
@@ -1073,48 +1307,528 @@ async function executeToolCallUnsafe(
         const limit = readBoundedInteger(input, 'limit', { defaultValue: 6, min: 1, max: 10 })
         if (!limit.ok) return invalidInput(limit.message)
         const sources = await listWorkspaceRecentKnowledgeServer(workspaceId, limit.value)
-        return { type: 'knowledge_sources', sources }
+        const note = sources.length <= 2
+          ? await probeDegradedKnowledgeNote(workspaceId)
+          : undefined
+        return {
+          type: 'knowledge_sources',
+          sources,
+          ...(note ? { note } : {}),
+        }
+      }
+
+      case 'wiki_health': {
+        const health = await getWorkspaceKnowledgeHealthServer(workspaceId)
+        return {
+          type: 'knowledge_health',
+          health,
+          advice: buildKnowledgeHealthAdvice(health),
+          summary: summarizeKnowledgeHealth(health),
+        }
+      }
+
+      case 'wiki_reindex': {
+        const reindexed = await reindexWorkspaceKnowledgeServer(workspaceId)
+        return {
+          type: 'knowledge_reindex',
+          reindexed_count: reindexed.repair.reindexedObjectCount,
+          failed_count: reindexed.repair.failedObjectCount,
+          health: reindexed.health,
+          advice: buildKnowledgeHealthAdvice(reindexed.health),
+          summary: summarizeKnowledgeHealth(reindexed.health),
+        }
+      }
+
+      case 'list_backlinks': {
+        const id = readString(input['id'])
+        if (!id) return invalidInput('Object ID is required')
+        const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
+        if (!limit.ok) return invalidInput(limit.message)
+        const maxSnippetChars = readBoundedInteger(input, 'max_snippet_chars', { defaultValue: 120, min: 20, max: 500 })
+        if (!maxSnippetChars.ok) return invalidInput(maxSnippetChars.message)
+        const fingerprint = queryFingerprint('list_backlinks', workspaceId, {
+          id,
+          max_snippet_chars: maxSnippetChars.value,
+        })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'source_id')
+        if (!cursorCheck.ok) return cursorCheck.error
+
+        const source = await getWorkspaceKnowledgeObjectServer(workspaceId, id, false)
+        if (!source) return notFound(`Object ${id} not found in this workspace`)
+
+        const uniqueBacklinks = [...new Map(
+          source.relationships
+            .filter((rel) => rel.type === 'backlink' && rel.objectId !== id)
+            .map((rel) => [rel.objectId, rel]),
+        ).values()].sort((a, b) => a.objectId.localeCompare(b.objectId))
+
+        const page = paginateSnapshotItems(uniqueBacklinks, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'source_id',
+          getUpdatedAt: () => source.updatedAt,
+        })
+
+        let contentMap = new Map<string, { encrypted: boolean; doc: Record<string, unknown> | null }>()
+        if (page.items.length > 0) {
+          contentMap = await listContentRecords(page.items.map((item) => item.objectId), workspaceId)
+            .catch(() => new Map())
+        }
+
+        let encryptedSources = 0
+        const backlinks: McpBacklinkItem[] = page.items.map((rel) => {
+          const entry = contentMap.get(rel.objectId)
+          if (entry?.encrypted) {
+            encryptedSources += 1
+            return {
+              source_id: rel.objectId,
+              title: rel.title && !isEncryptedMetadataValue(rel.title) ? rel.title : null,
+              snippet: null,
+              deep_link: `/object/${rel.objectId}`,
+              encrypted: true,
+            }
+          }
+          const extracted = entry?.doc ? extractBacklinkSnippet(entry.doc, id, maxSnippetChars.value) : null
+          return {
+            source_id: rel.objectId,
+            title: rel.title && !isEncryptedMetadataValue(rel.title) ? rel.title : null,
+            snippet: extracted?.snippet ?? null,
+            deep_link: `/object/${rel.objectId}`,
+          }
+        })
+
+        const notes: string[] = []
+        if (source.availability === 'encrypted_locked') {
+          notes.push('This workspace or object is end-to-end encrypted; server-side backlink detection cannot inspect encrypted page bodies.')
+        }
+        if (encryptedSources > 0) {
+          notes.push(`${encryptedSources} linking object(s) have end-to-end encrypted content; their snippets are omitted.`)
+        }
+
+        return {
+          type: 'backlinks',
+          target: {
+            id: source.objectId,
+            title: source.title && !isEncryptedMetadataValue(source.title) ? source.title : null,
+            type: source.objectType,
+          },
+          availability: source.availability,
+          backlinks,
+          next_cursor: page.nextCursor,
+          total: page.total,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
+        }
+      }
+
+      case 'list_comments': {
+        const id = readString(input['id'])
+        if (!id) return invalidInput('Object ID is required')
+        const rawIncludeResolved = input['include_resolved']
+        if (rawIncludeResolved !== undefined && typeof rawIncludeResolved !== 'boolean') {
+          return invalidInput('include_resolved must be a boolean')
+        }
+        const includeResolved = rawIncludeResolved ?? true
+        let blockId: string | undefined
+        if (Object.hasOwn(input, 'block_id') && input['block_id'] !== undefined) {
+          const parsedBlock = readString(input['block_id'])
+          if (!parsedBlock) return invalidInput('block_id must be a non-empty string')
+          blockId = parsedBlock
+        }
+        const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
+        if (!limit.ok) return invalidInput(limit.message)
+        const maxBodyChars = readBoundedInteger(input, 'max_body_chars', { defaultValue: 2000, min: 50, max: 10000 })
+        if (!maxBodyChars.ok) return invalidInput(maxBodyChars.message)
+
+        const fingerprint = queryFingerprint('list_comments', workspaceId, {
+          id,
+          include_resolved: includeResolved,
+          block_id: blockId ?? null,
+          max_body_chars: maxBodyChars.value,
+        })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'created_at')
+        if (!cursorCheck.ok) return cursorCheck.error
+
+        const obj = await getObject(id, workspaceId)
+        if (!obj) return notFound(`Object ${id} not found in this workspace`)
+
+        const [commentPage, members] = await Promise.all([
+          listCommentsForObject(id, workspaceId),
+          listMembers(workspaceId).catch(() => [] as AuroraWorkspaceMember[]),
+        ])
+
+        const needsAnchors = commentPage.items.some((item) => Boolean(item.block_id))
+        let doc: Record<string, unknown> | null = null
+        let contentEncrypted = false
+        if (needsAnchors) {
+          const contentMap = await listContentRecords([id], workspaceId).catch(() => new Map())
+          const entry = contentMap.get(id)
+          doc = entry?.doc ?? null
+          contentEncrypted = Boolean(entry?.encrypted)
+        }
+
+        const built = buildMcpComments(commentPage.items, {
+          members,
+          doc,
+          contentEncrypted,
+          includeResolved,
+          blockId,
+          maxBodyChars: maxBodyChars.value,
+        })
+
+        const page = paginateSnapshotItems(built.comments, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'created_at',
+          getUpdatedAt: (comment) => comment.updated_at,
+        })
+
+        const notes: string[] = []
+        if (built.encryptedCount > 0) {
+          notes.push(`${built.encryptedCount} comment(s) are end-to-end encrypted and their text is hidden.`)
+        }
+        if (contentEncrypted && needsAnchors) {
+          notes.push('Object content is end-to-end encrypted, so block anchor text is hidden.')
+        }
+        if (commentPage.truncatedByCap) {
+          notes.push('Only the first 1000 comments were scanned.')
+        }
+
+        return {
+          type: 'comments',
+          object: {
+            id: obj.id,
+            title: obj.title && !isEncryptedMetadataValue(obj.title) ? obj.title : null,
+            type: obj.type,
+          },
+          comments: page.items,
+          next_cursor: page.nextCursor,
+          total: page.total,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
+        }
+      }
+
+      case 'list_saved_views': {
+        let sourceKind: 'database' | 'collection' | undefined
+        if (Object.hasOwn(input, 'source_kind') && input['source_kind'] !== undefined) {
+          const value = readString(input['source_kind'])
+          if (value !== 'database' && value !== 'collection') {
+            return invalidInput('source_kind must be database or collection')
+          }
+          sourceKind = value
+        }
+        let ownerObjectId: string | undefined
+        if (Object.hasOwn(input, 'owner_object_id') && input['owner_object_id'] !== undefined) {
+          const value = readString(input['owner_object_id'])
+          if (!value) return invalidInput('owner_object_id must be a non-empty string')
+          ownerObjectId = value
+        }
+        const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
+        if (!limit.ok) return invalidInput(limit.message)
+
+        const fingerprint = queryFingerprint('list_saved_views', workspaceId, {
+          source_kind: sourceKind ?? null,
+          owner_object_id: ownerObjectId ?? null,
+        })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'owner_id')
+        if (!cursorCheck.ok) return cursorCheck.error
+
+        const loaded = await loadWorkspaceSavedViews(workspaceId, { sourceKind, ownerObjectId })
+        if (loaded.ownerNotFound) return notFound(`Object ${loaded.ownerNotFound} not found in this workspace`)
+        if (loaded.invalidOwner) return invalidInput(loaded.invalidOwner)
+
+        const page = paginateSnapshotItems(loaded.views, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'owner_id',
+          getUpdatedAt: (view) => view.ownerUpdatedAt,
+        })
+        const encryptedViews = loaded.views.filter((view) => view.encrypted).length
+        return {
+          type: 'saved_views',
+          views: page.items.map(toSavedViewSummary),
+          next_cursor: page.nextCursor,
+          total: page.total,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          ...(encryptedViews > 0
+            ? { note: `${encryptedViews} database/collection configuration(s) are end-to-end encrypted and cannot be inspected.` }
+            : {}),
+        }
+      }
+
+      case 'run_saved_view': {
+        const viewId = readString(input['view_id'])
+        const ownerObjectId = readString(input['owner_object_id'])
+        const viewName = readString(input['name'])
+        if (!viewId && !ownerObjectId && !viewName) {
+          return invalidInput('At least one of view_id, owner_object_id, or name is required')
+        }
+        const limit = readBoundedInteger(input, 'limit', { defaultValue: 20, min: 1, max: 50 })
+        if (!limit.ok) return invalidInput(limit.message)
+        const maxValueChars = readBoundedInteger(input, 'max_value_chars', { defaultValue: 500, min: 20, max: 10000 })
+        if (!maxValueChars.ok) return invalidInput(maxValueChars.message)
+
+        const fingerprint = queryFingerprint('run_saved_view', workspaceId, {
+          view_id: viewId ?? null,
+          owner_object_id: ownerObjectId ?? null,
+          name: viewName?.toLowerCase() ?? null,
+          max_value_chars: maxValueChars.value,
+        })
+        const cursorCheck = readOptionalCursor(input, fingerprint, 'view_sort')
+        if (!cursorCheck.ok) return cursorCheck.error
+
+        const loaded = await loadWorkspaceSavedViews(workspaceId, { ownerObjectId: ownerObjectId ?? undefined })
+        if (loaded.ownerNotFound) return notFound(`Object ${loaded.ownerNotFound} not found in this workspace`)
+        if (loaded.invalidOwner) return invalidInput(loaded.invalidOwner)
+
+        let targetView: ParsedSavedView | undefined
+        if (viewId) {
+          targetView = loaded.views.find((view) => view.id === viewId)
+        } else if (viewName) {
+          const wanted = viewName.toLowerCase()
+          const matches = loaded.views.filter((view) => view.name?.toLowerCase() === wanted)
+          if (matches.length > 1) {
+            return invalidInput(`Multiple saved views match "${viewName}". Specify view_id: ${matches.map((m) => m.id).join(', ')}`)
+          }
+          targetView = matches[0]
+        } else if (ownerObjectId) {
+          targetView = loaded.views[0]
+        }
+
+        if (!targetView) {
+          return notFound(`Saved view ${viewId ?? viewName ?? ownerObjectId} not found in this workspace`)
+        }
+
+        const summary = toSavedViewSummary(targetView)
+        if (targetView.encrypted) {
+          return {
+            type: 'saved_view_rows',
+            view: summary,
+            availability: 'encrypted_locked',
+            rows: [],
+            next_cursor: null,
+            total: 0,
+            note: 'This saved view configuration is end-to-end encrypted and cannot be evaluated by the MCP server.',
+          }
+        }
+
+        let candidates: AuroraObjectRecord[] = []
+        let candidateCapReached = false
+        const manualIdSet = new Set(targetView.manualIds)
+
+        if (targetView.sourceKind === 'database') {
+          const dbRowType = `database-row:${targetView.ownerObjectId}`
+          candidates = await listVisibleObjects(workspaceId, dbRowType, PLANNING_TASKS_MAX, { excludeTemplates: true })
+          if (candidates.length === 0 && targetView.targetTypeId && !isHiddenSystemObjectType(targetView.targetTypeId)) {
+            candidates = await listVisibleObjects(workspaceId, targetView.targetTypeId, PLANNING_TASKS_MAX, { excludeTemplates: true })
+          }
+          candidateCapReached = candidates.length >= PLANNING_TASKS_MAX
+        } else if (targetView.collectionQuery) {
+          const singleType = targetView.collectionQuery.typeFilters.length === 1
+            ? targetView.collectionQuery.typeFilters[0]
+            : undefined
+          const scanned = singleType && isHiddenSystemObjectType(singleType)
+            ? []
+            : await listVisibleObjects(workspaceId, singleType, PLANNING_TASKS_MAX, { excludeTemplates: true })
+          candidateCapReached = scanned.length >= PLANNING_TASKS_MAX
+          const byId = new Map<string, AuroraObjectRecord>()
+          for (const item of scanned) {
+            if (item.id === targetView.ownerObjectId || item.is_template) continue
+            byId.set(item.id, item)
+          }
+          const missingManual = targetView.manualIds.filter((manualId) => !byId.has(manualId)).slice(0, PLANNING_TASKS_MAX)
+          if (missingManual.length > 0) {
+            for (const manualObj of await listObjectsByIds(missingManual, workspaceId)) {
+              byId.set(manualObj.id, manualObj)
+            }
+          }
+          candidates = [...byId.values()]
+        } else {
+          candidates = await listObjectsByIds(targetView.manualIds.slice(0, PLANNING_TASKS_MAX), workspaceId)
+          candidateCapReached = targetView.manualIds.length > PLANNING_TASKS_MAX
+        }
+
+        const allProps = candidates.length > 0
+          ? await listProperties(candidates.map((item) => item.id), workspaceId, { maxPages: 100 })
+          : []
+        const propsByObject = new Map<string, AuroraPropertyRecord[]>()
+        for (const prop of allProps) {
+          const list = propsByObject.get(prop.object_id) ?? []
+          list.push(prop)
+          propsByObject.set(prop.object_id, list)
+        }
+
+        const now = new Date()
+        const unevaluatedSet = new Set<string>()
+        const matching: AuroraObjectRecord[] = []
+        for (const candidate of candidates) {
+          const props = propsByObject.get(candidate.id) ?? []
+          if (targetView.sourceKind === 'collection' && manualIdSet.has(candidate.id)) {
+            matching.push(candidate)
+            continue
+          }
+          const evaluation = evaluateSavedViewCandidate(targetView, candidate, props, now)
+          for (const key of evaluation.unevaluatedFilters) unevaluatedSet.add(key)
+          if (evaluation.matches) matching.push(candidate)
+        }
+
+        const sorted = sortSavedViewCandidates(matching, propsByObject, targetView)
+        const page = paginateSnapshotItems(sorted, {
+          limit: limit.value,
+          cursor: cursorCheck.cursor,
+          fingerprint,
+          sort: 'view_sort',
+          getUpdatedAt: (item) => item.updated_at,
+        })
+
+        const rows = page.items.map((item) => buildSavedViewRow(item, propsByObject.get(item.id) ?? [], {
+          visibleProperties: targetView.visibleProperties,
+          schema: targetView.schema,
+          maxValueChars: maxValueChars.value,
+        }))
+
+        const notes: string[] = []
+        if (candidateCapReached) {
+          notes.push(`Evaluated up to ${PLANNING_TASKS_MAX} candidate objects; narrow the view or workspace scope for exhaustive results.`)
+        }
+        const unevaluatedFilters = [...unevaluatedSet]
+        if (unevaluatedFilters.length > 0) {
+          notes.push(`Filters on computed or relation fields (${unevaluatedFilters.join(', ')}) require local Aurora evaluation and did not match remotely.`)
+        }
+        if (rows.some((row) => row.encrypted_fields?.length)) {
+          notes.push('Some row values are end-to-end encrypted and are omitted (see encrypted_fields); filters never match encrypted values.')
+        }
+
+        return {
+          type: 'saved_view_rows',
+          view: summary,
+          availability: 'available',
+          rows,
+          next_cursor: page.nextCursor,
+          total: page.total,
+          ...(page.remaining > 0 ? { remaining: page.remaining } : {}),
+          ...(unevaluatedFilters.length > 0 ? { unevaluated_filters: unevaluatedFilters } : {}),
+          ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
+        }
       }
 
       case 'get_object': {
         const id = String(input['id'] ?? '')
         const format = readContentFormat(input)
-        const read = await readConsistently(id, workspaceId, { content: true, format })
+        const maxChars = readBoundedInteger(input, 'max_chars', {
+          defaultValue: DEFAULT_GET_OBJECT_MAX_CHARS,
+          min: 1,
+          max: MAX_GET_OBJECT_MAX_CHARS,
+        })
+        if (!maxChars.ok) return invalidInput(maxChars.message)
+        const offset = readBoundedInteger(input, 'offset', {
+          defaultValue: 0,
+          min: 0,
+          max: MAX_GET_OBJECT_OFFSET,
+        })
+        if (!offset.ok) return invalidInput(offset.message)
+        let section: string | undefined
+        if (Object.hasOwn(input, 'section') && input['section'] !== undefined) {
+          const parsedSection = readString(input['section'])
+          if (!parsedSection) return invalidInput('section must be a non-empty heading string')
+          section = parsedSection
+        }
+        const fieldsResult = parseGetObjectFields(input['fields'])
+        if (!fieldsResult.ok) return invalidInput(fieldsResult.message)
+        const includeContent = fieldsResult.fields.has('content')
+        const includeProperties = fieldsResult.fields.has('properties')
+        if (section && !includeContent) {
+          return invalidInput('section requires content in fields')
+        }
+
+        const read = await readConsistently(id, workspaceId, {
+          content: includeContent,
+          properties: includeProperties,
+        })
         if (read === 'not_found') return notFound(`Object ${id} not found in this workspace`)
         if (read === 'unstable') return unstableRead(id)
         const { obj, properties: rawProps } = read
-        const content = read.content!
-        let schema: readonly unknown[] = []
-        let computedPropertiesStatus: 'complete' | 'unavailable' = 'complete'
-        if (obj.type.startsWith('custom:')) {
-          try {
-            const typeId = obj.type.slice('custom:'.length)
-            const objectType = (await listAuroraObjectTypes(workspaceId))
-              .find((candidate) => candidate.id === typeId)
-            if (objectType) schema = objectType.schema
-            else computedPropertiesStatus = 'unavailable'
-          } catch {
+
+        let propertyResult: ReturnType<typeof buildMcpObjectPropertyResult> | null = null
+        if (includeProperties) {
+          let schema: readonly unknown[] = []
+          let computedPropertiesStatus: 'complete' | 'unavailable' = 'complete'
+          if (obj.type.startsWith('custom:')) {
+            try {
+              const typeId = obj.type.slice('custom:'.length)
+              const objectType = (await listAuroraObjectTypes(workspaceId))
+                .find((candidate) => candidate.id === typeId)
+              if (objectType) schema = objectType.schema
+              else computedPropertiesStatus = 'unavailable'
+            } catch {
+              computedPropertiesStatus = 'unavailable'
+            }
+          } else if (obj.type.startsWith('database-row:')) {
+            // Freeform schemas may exist only in a trusted client or encrypted
+            // database config; this remote server must not infer/evaluate them.
             computedPropertiesStatus = 'unavailable'
           }
-        } else if (obj.type.startsWith('database-row:')) {
-          // Freeform schemas may exist only in a trusted client or encrypted
-          // database config; this remote server must not infer/evaluate them.
-          computedPropertiesStatus = 'unavailable'
+          propertyResult = buildMcpObjectPropertyResult({
+            rawProperties: rawProps,
+            schema,
+            computedPropertiesStatus,
+          })
         }
-        const propertyResult = buildMcpObjectPropertyResult({
-          rawProperties: rawProps,
-          schema,
-          computedPropertiesStatus,
-        })
+
+        let contentFields: {
+          availability: Availability
+          content: string | null
+          total_chars?: number
+          truncated?: boolean
+          offset?: number
+          next_offset?: number | null
+          section?: string
+        } | null = null
+
+        if (includeContent) {
+          const content = read.content!
+          if (content.availability === 'available' && content.text !== null) {
+            let sourceText = format === 'markdown' && content.doc?.['type'] === 'doc'
+              ? tipTapDocToMarkdown(content.doc)
+              : content.text
+            if (section) {
+              const matchedSection = extractSectionFromDoc(content.doc, sourceText, section, format === 'markdown' ? tipTapDocToMarkdown : undefined)
+              if (matchedSection === null) return notFound(`Section "${section}" not found in object ${id}`)
+              sourceText = matchedSection
+            }
+            const sliced = sliceBoundedText(sourceText, { maxChars: maxChars.value, offset: offset.value })
+            contentFields = {
+              availability: 'available',
+              content: sliced.content,
+              total_chars: sliced.totalChars,
+              truncated: sliced.truncated,
+              ...(offset.value > 0 ? { offset: offset.value } : {}),
+              ...(sliced.truncated ? { next_offset: sliced.nextOffset } : {}),
+              ...(section ? { section } : {}),
+            }
+          } else {
+            contentFields = {
+              availability: content.availability,
+              content: null,
+              total_chars: 0,
+              truncated: false,
+              ...(section ? { section } : {}),
+            }
+          }
+        }
 
         return {
           type: 'object',
           object: { id: obj.id, title: obj.title, type: obj.type, icon: obj.icon },
           // #51: pass this back as expected_updated_at so a write refuses if the object changed meanwhile.
           updated_at: read.revision,
-          availability: content.availability,
-          content: content.text,
-          ...propertyResult,
+          ...(fieldsResult.explicit ? { fields: [...fieldsResult.fields] } : {}),
+          ...(contentFields ?? {}),
+          ...(propertyResult ?? {}),
         }
       }
 
@@ -2293,18 +3007,46 @@ export function formatToolResult(result: ToolResult): string {
     case 'workspaces':
       if (!result.workspaces.length) return 'No granted workspaces.'
       return result.workspaces.map((workspace) => `- ${workspace.name} (${workspace.alias}, ${workspace.workspaceId})`).join('\n')
-    case 'objects':
-      if (!result.objects.length) return 'No objects found.'
-      return result.objects.map((o) => `- [${o.type}] ${o.title ?? '(Untitled)'} (${o.id})`).join('\n')
+    case 'objects': {
+      if (!result.objects.length) {
+        return result.note ? `No objects found.\nNote: ${result.note}` : 'No objects found.'
+      }
+      const lines = result.objects.map((o) => `- [${o.type}] ${o.title ?? '(Untitled)'} (${o.id})`)
+      const footer = formatCursorFooter(result.next_cursor, result.remaining)
+      if (footer) lines.push(footer)
+      if (result.note) lines.push(`Note: ${result.note}`)
+      return lines.join('\n')
+    }
     case 'object': {
-      const propLines = Object.entries(result.properties)
-        .map(([k, v]) => `  ${k}: ${v}`)
-        .join('\n')
-      const computedLines = Object.entries(result.computed_properties)
-        .map(([key, value]) =>
-          `  ${value.label} [${key}]: unavailable (trusted local evaluation required)`,
-        )
-        .join('\n')
+      const propLines = result.properties
+        ? Object.entries(result.properties)
+            .map(([k, v]) => `  ${k}: ${v}`)
+            .join('\n')
+        : ''
+      const computedLines = result.computed_properties
+        ? Object.entries(result.computed_properties)
+            .map(([key, value]) =>
+              `  ${value.label} [${key}]: unavailable (trusted local evaluation required)`,
+            )
+            .join('\n')
+        : ''
+      const contentSection = result.availability === undefined && result.content === undefined
+        ? ''
+        : result.content
+          ? `\n\n${result.content}${
+              result.truncated && result.next_offset !== undefined && result.next_offset !== null
+                ? `\n${formatTruncationFooter(result.content.length, result.total_chars ?? result.content.length, result.next_offset)}`
+                : ''
+            }`
+          : result.availability === 'encrypted_locked'
+            ? '\n*(content is end-to-end encrypted and locked)*'
+            : result.availability === 'permission_denied'
+              ? '\n*(permission denied for content)*'
+              : result.availability === 'not_found'
+                ? '\n*(content not found)*'
+                : result.availability === 'available'
+                  ? '\n*(empty slice at requested offset)*'
+                  : '\n*(no content)*'
       return [
         `**${result.object.title ?? 'Untitled'}** (${result.object.type}, ${result.object.id})`,
         propLines ? `\nProperties:\n${propLines}` : '',
@@ -2312,15 +3054,7 @@ export function formatToolResult(result: ToolResult): string {
         result.computed_properties_status === 'unavailable'
           ? '\nComputed property schema/results are unavailable to this remote MCP server.'
           : '',
-        result.content
-          ? `\n\n${result.content}`
-          : result.availability === 'encrypted_locked'
-            ? '\n*(content is end-to-end encrypted and locked)*'
-            : result.availability === 'permission_denied'
-              ? '\n*(permission denied for content)*'
-              : result.availability === 'not_found'
-                ? '\n*(content not found)*'
-                : '\n*(no content)*',
+        contentSection,
       ].join('')
     }
     case 'created':
@@ -2377,9 +3111,11 @@ export function formatToolResult(result: ToolResult): string {
       return `Content appended to ${result.id}`
     case 'property_set':
       return `Set property "${result.key}" = "${result.value}" on ${result.objectId}`
-    case 'knowledge_sources':
-      if (!result.sources.length) return 'No matching workspace sources.'
-      return result.sources.map((source, index) => {
+    case 'knowledge_sources': {
+      if (!result.sources.length) {
+        return result.note ? `No matching workspace sources.\nNote: ${result.note}` : 'No matching workspace sources.'
+      }
+      const rendered = result.sources.map((source, index) => {
         const header = `[${index + 1}] ${source.title ?? '(Untitled)'} (${source.objectType}, ${source.objectId})`
         const lines = [
           header,
@@ -2396,6 +3132,24 @@ export function formatToolResult(result: ToolResult): string {
         }
         return lines.join('\n')
       }).join('\n\n')
+      const extras: string[] = []
+      const footer = formatCursorFooter(result.next_cursor, result.remaining)
+      if (footer) extras.push(footer)
+      if (result.note) extras.push(`Note: ${result.note}`)
+      return extras.length ? `${rendered}\n${extras.join('\n')}` : rendered
+    }
+    case 'knowledge_health':
+      return formatKnowledgeHealthText(result.health, result.advice, result.summary)
+    case 'knowledge_reindex':
+      return formatKnowledgeReindexText(result)
+    case 'backlinks':
+      return formatBacklinksText(result)
+    case 'comments':
+      return formatCommentsText(result)
+    case 'saved_views':
+      return formatSavedViewsText(result)
+    case 'saved_view_rows':
+      return formatSavedViewRowsText(result)
     case 'mcp_tool_coverage':
       return JSON.stringify(result.audit, null, 2)
     case 'mcp_workflow_recipes':

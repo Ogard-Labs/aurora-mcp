@@ -71,6 +71,67 @@ export const RECURRENCE_SUCCESSOR_ID_LENGTH = 15
 /** AuroraCloud error `code` values that `src/errors.ts` turns into specific messages. */
 export const EMAIL_VERIFICATION_REQUIRED_CODE = 'email_verification_required'
 export const WRITE_REFUSED_CODE = 'write_refused'
+export const MCP_GRANT_DENIED_CODE = 'mcp_grant_denied'
+export const MCP_WORKSPACE_REQUIRED_CODE = 'mcp_workspace_required'
+
+/** Workspace knowledge health states and recovery actions (auroradocs `apps/api/src/lib/knowledgeHealth.ts`, #54). */
+export const KNOWLEDGE_HEALTH_STATUSES = [
+  'current',
+  'indexing',
+  'stale',
+  'disabled',
+  'encrypted_locked',
+  'provider_missing',
+  'offline_unavailable',
+  'unsupported',
+] as const
+export type WorkspaceKnowledgeHealthStatus = (typeof KNOWLEDGE_HEALTH_STATUSES)[number]
+
+export const KNOWLEDGE_HEALTH_RECOVERY_ACTIONS = [
+  'none',
+  'reindex',
+  'open_settings',
+  'unlock_workspace',
+] as const
+export type WorkspaceKnowledgeRecoveryAction = (typeof KNOWLEDGE_HEALTH_RECOVERY_ACTIONS)[number]
+
+/** Saved-view relative date tokens (auroradocs `packages/core/src/lib/relativeDates.ts`, #61). */
+export const RELATIVE_DATE_TOKENS = [
+  'today',
+  'yesterday',
+  'tomorrow',
+  'thisWeek',
+  'lastWeek',
+  'nextWeek',
+  'thisMonth',
+  'lastMonth',
+  'nextMonth',
+  'thisYear',
+  'past7Days',
+  'next7Days',
+  'past30Days',
+  'next30Days',
+] as const
+export type RelativeDateToken = (typeof RELATIVE_DATE_TOKENS)[number]
+
+/** Saved-view filter operators (auroradocs `packages/core/src/lib/savedViewQuery.ts`, #61). */
+export const SAVED_VIEW_FILTER_OPERATORS = [
+  'contains',
+  'doesNotContain',
+  'equals',
+  'doesNotEqual',
+  'startsWith',
+  'endsWith',
+  'isEmpty',
+  'isNotEmpty',
+  'relationEquals',
+  'relationContains',
+  'greaterThan',
+  'greaterThanOrEqual',
+  'lessThan',
+  'lessThanOrEqual',
+] as const
+export type SavedViewFilterOperator = (typeof SAVED_VIEW_FILTER_OPERATORS)[number]
 
 /** ADR-46 structured artifact, presentation, and asset URI contract (auroradocs `apps/api/src/lib/structuredContentValidation.ts`). */
 export const ARTIFACT_TIERS = ['static-design', 'running-design'] as const
@@ -151,6 +212,7 @@ export const AURORA_ROUTES = {
   mcpWorkspaces: '/api/mcp/workspaces',
   importCapabilities: '/api/mcp/workspaces/:workspaceId/import-capabilities',
   knowledgeHealth: '/api/knowledge/workspaces/:workspaceId/health',
+  knowledgeReindex: '/api/knowledge/workspaces/:workspaceId/reindex',
   knowledgeSearch: '/api/knowledge/workspaces/:workspaceId/search',
   knowledgeObject: '/api/knowledge/workspaces/:workspaceId/objects/:objectId',
   knowledgeRelated: '/api/knowledge/workspaces/:workspaceId/related/:objectId',
@@ -337,6 +399,22 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     lineEnd: true,
   },
   {
+    id: 'error-mcp-grant-denied',
+    what: 'error code for a denied MCP workspace grant or scope',
+    value: MCP_GRANT_DENIED_CODE,
+    file: 'apps/api/src/lib/requireMcpScope.ts',
+    source: `code: '${MCP_GRANT_DENIED_CODE}'`,
+    usedBy: ['src/errors.ts'],
+  },
+  {
+    id: 'error-mcp-workspace-required',
+    what: 'error code when an MCP client request omits its explicit workspace',
+    value: MCP_WORKSPACE_REQUIRED_CODE,
+    file: 'apps/api/src/lib/requireMcpScope.ts',
+    source: `code: '${MCP_WORKSPACE_REQUIRED_CODE}'`,
+    usedBy: ['src/errors.ts', 'src/auroraClient.ts'],
+  },
+  {
     id: 'route-mcp-workspaces',
     what: 'MCP workspace list route',
     value: AURORA_ROUTES.mcpWorkspaces,
@@ -360,7 +438,7 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     source: `'${AURORA_ROUTES.importCapabilities}'`,
     usedBy: ['src/auroraClient.ts'],
   },
-  ...(['knowledgeHealth', 'knowledgeSearch', 'knowledgeObject', 'knowledgeRelated', 'knowledgeRecent'] as const).map((name): AuroraContractEntry => ({
+  ...(['knowledgeHealth', 'knowledgeReindex', 'knowledgeSearch', 'knowledgeObject', 'knowledgeRelated', 'knowledgeRecent'] as const).map((name): AuroraContractEntry => ({
     id: `route-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
     what: `knowledge route ${AURORA_ROUTES[name]}`,
     value: AURORA_ROUTES[name],
@@ -368,6 +446,24 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     source: `'${AURORA_ROUTES[name]}'] as const`,
     usedBy: name === 'knowledgeHealth' ? ['src/auroraClient.ts', 'src/doctor.ts'] : ['src/auroraClient.ts'],
   })),
+  {
+    id: 'knowledge-health-statuses',
+    what: 'workspace knowledge health status enum',
+    value: KNOWLEDGE_HEALTH_STATUSES.map((status) => `'${status}',`).join(' '),
+    file: 'apps/api/src/lib/knowledgeHealth.ts',
+    source: `export const KNOWLEDGE_HEALTH_STATUSES = [ ${KNOWLEDGE_HEALTH_STATUSES.map((status) => `'${status}',`).join(' ')} ] as const`,
+    usedBy: ['src/wikiHealth.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'knowledge-health-recovery-actions',
+    what: 'workspace knowledge health recovery action enum',
+    value: KNOWLEDGE_HEALTH_RECOVERY_ACTIONS.map((action) => `'${action}',`).join(' '),
+    file: 'apps/api/src/lib/knowledgeHealth.ts',
+    source: `export const KNOWLEDGE_HEALTH_RECOVERY_ACTIONS = [ ${KNOWLEDGE_HEALTH_RECOVERY_ACTIONS.map((action) => `'${action}',`).join(' ')} ] as const`,
+    usedBy: ['src/wikiHealth.ts', 'src/toolCatalog.ts'],
+    lineEnd: true,
+  },
   {
     id: 'knowledge-response-items',
     what: 'knowledge responses list their sources in `items`',
@@ -547,6 +643,65 @@ export const AURORA_CONTRACT: readonly AuroraContractEntry[] = [
     file: 'packages/core/src/lib/dailyNotes.ts',
     source: `return title === dateKey && !isDeleted && (type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[0]}' || type === '${DAILY_NOTE_COMPAT_OBJECT_TYPES[1]}')`,
     usedBy: ['src/dailyNotes.ts', 'src/auroraClient.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'comments-collection-scope',
+    what: 'comments collection reads use content.read scope',
+    value: 'comments',
+    file: 'apps/api/src/lib/mcpTokens.ts',
+    source: "case 'comments': case 'ydoc_states': return kind === 'read' ? 'content.read' : 'content.write'",
+    usedBy: ['src/auroraClient.ts'],
+  },
+  {
+    id: 'comment-record-shape',
+    what: 'serialized comment record fields',
+    value: 'resolved_at',
+    file: 'apps/api/src/routes/collectionSerializers.ts',
+    source: "export function serializeCommentRecord(record: DbCommentRecord): Record<string, unknown> { return { id: record.id, object_id: record.object_id, workspace_id: record.workspace_id, block_id: record.block_id ?? null, parent_id: record.parent_id ?? null, user_id: record.user_id, body: record.body, mention_user_ids: Array.isArray(record.mention_user_ids) ? record.mention_user_ids : [], is_deleted: record.is_deleted, resolved_at: record.resolved_at ?? null, resolved_by: record.resolved_by ?? null, guest_name: record.guest_name ?? null, created: record.created_at, updated: record.updated_at, created_at: record.created_at, updated_at: record.updated_at, collectionName: 'comments', } }",
+    usedBy: ['src/auroraClient.ts', 'src/readContext.ts'],
+  },
+  {
+    id: 'backlink-node-types',
+    what: 'objectLink and pageEmbed node link attributes',
+    value: 'objectLink',
+    file: 'apps/api/src/lib/search.ts',
+    source: "if (record.type === 'objectLink' && typeof record.attrs?.id === 'string') { ids.add(record.attrs.id) } if (record.type === 'pageEmbed' && typeof record.attrs?.objectId === 'string') { ids.add(record.attrs.objectId) }",
+    usedBy: ['src/readContext.ts'],
+  },
+  {
+    id: 'saved-view-relative-date-tokens',
+    what: 'relative date filter tokens',
+    value: RELATIVE_DATE_TOKENS.map((token) => `'${token}',`).join(' '),
+    file: 'packages/core/src/lib/relativeDates.ts',
+    source: `export const RELATIVE_DATE_TOKENS = [ ${RELATIVE_DATE_TOKENS.map((token) => `'${token}',`).join(' ')} ] as const`,
+    usedBy: ['src/readContext.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'saved-view-filter-operators',
+    what: 'saved view filter operator set',
+    value: SAVED_VIEW_FILTER_OPERATORS.map((operator) => `'${operator}',`).join(' '),
+    file: 'packages/core/src/lib/savedViewQuery.ts',
+    source: `const OPERATORS = new Set<AuroraSavedViewFilterOperator>([ ${SAVED_VIEW_FILTER_OPERATORS.map((operator) => `'${operator}',`).join(' ')} ])`,
+    usedBy: ['src/readContext.ts'],
+    lineEnd: true,
+  },
+  {
+    id: 'saved-view-collection-id',
+    what: 'default collection saved view id format',
+    value: 'collection:',
+    file: 'packages/core/src/lib/savedViews.ts',
+    source: 'id: `collection:${options.collectionId}:default`,',
+    usedBy: ['src/readContext.ts'],
+  },
+  {
+    id: 'saved-view-database-id',
+    what: 'fallback database saved view id format',
+    value: 'database:',
+    file: 'packages/core/src/lib/savedViews.ts',
+    source: "const viewId = stringOrNull(view.id) ?? `database:${options.databaseId}:${index === 0 ? 'default' : index + 1}`",
+    usedBy: ['src/readContext.ts'],
     lineEnd: true,
   },
 ]

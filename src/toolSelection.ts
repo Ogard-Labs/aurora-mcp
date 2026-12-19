@@ -72,6 +72,10 @@ export const TOOL_TOOLSETS: Readonly<Record<string, ToolsetName>> = {
   wiki_get_page: 'knowledge',
   wiki_related: 'knowledge',
   wiki_recent: 'knowledge',
+  wiki_health: 'knowledge',
+  wiki_reindex: 'knowledge',
+  list_backlinks: 'knowledge',
+  list_comments: 'knowledge',
 
   // projects: bounded project resume packets and change cursors
   get_project_context: 'projects',
@@ -82,6 +86,8 @@ export const TOOL_TOOLSETS: Readonly<Record<string, ToolsetName>> = {
   plan_custom_database: 'databases',
   apply_custom_database_plan: 'databases',
   update_object_type: 'databases',
+  list_saved_views: 'databases',
+  run_saved_view: 'databases',
 
   // templates: reusable object templates
   list_templates: 'templates',

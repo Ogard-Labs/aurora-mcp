@@ -2,9 +2,17 @@ import {
   ARTIFACT_RUNTIME_LIBS,
   ARTIFACT_THEME_MODES,
   ARTIFACT_TIERS,
+  KNOWLEDGE_HEALTH_RECOVERY_ACTIONS,
+  KNOWLEDGE_HEALTH_STATUSES,
   PRESENTATION_LAYOUTS,
   PRESENTATION_THEMES,
 } from './auroraContract.js'
+import {
+  DEFAULT_GET_OBJECT_MAX_CHARS,
+  GET_OBJECT_FIELDS,
+  MAX_GET_OBJECT_MAX_CHARS,
+  MAX_GET_OBJECT_OFFSET,
+} from './pagination.js'
 
 type JsonSchema = {
   type?: string | string[]
@@ -86,6 +94,12 @@ const TOOL_EFFECTS: Readonly<Record<string, McpToolEffect>> = {
   wiki_get_page: 'read',
   wiki_related: 'read',
   wiki_recent: 'read',
+  wiki_health: 'read',
+  wiki_reindex: 'write',
+  list_backlinks: 'read',
+  list_comments: 'read',
+  list_saved_views: 'read',
+  run_saved_view: 'read',
   get_object: 'read',
   list_workspace_members: 'read',
   list_task_lists: 'read',
@@ -749,6 +763,164 @@ const PROJECT_RESUME_SCHEMA: JsonObjectSchema = {
   additionalProperties: false,
 }
 
+const PAGINATED_OBJECTS_RESULT_SCHEMA = resultSchema('objects', {
+  objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA },
+  next_cursor: nullableStringSchema,
+  remaining: { type: 'integer', minimum: 1 },
+  note: stringSchema,
+}, ['objects', 'next_cursor'])
+
+const KNOWLEDGE_HEALTH_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: [...KNOWLEDGE_HEALTH_STATUSES] },
+    indexedObjectCount: { type: 'integer', minimum: 0 },
+    eligibleObjectCount: { type: 'integer', minimum: 0 },
+    staleObjectCount: { type: 'integer', minimum: 0 },
+    lastIndexedAt: nullableStringSchema,
+    semanticIndexingEnabled: { type: 'boolean' },
+    localEmbeddingStatus: { type: 'string', enum: ['not_configured', 'ready', 'unavailable'] },
+    recoveryActions: { type: 'array', items: { type: 'string', enum: [...KNOWLEDGE_HEALTH_RECOVERY_ACTIONS] } },
+  },
+  required: [
+    'status',
+    'indexedObjectCount',
+    'eligibleObjectCount',
+    'staleObjectCount',
+    'lastIndexedAt',
+    'semanticIndexingEnabled',
+    'localEmbeddingStatus',
+    'recoveryActions',
+  ],
+  additionalProperties: false,
+}
+
+const KNOWLEDGE_HEALTH_ADVICE_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: [...KNOWLEDGE_HEALTH_RECOVERY_ACTIONS] },
+    message: stringSchema,
+  },
+  required: ['action', 'message'],
+  additionalProperties: false,
+}
+
+const BACKLINK_ITEM_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    source_id: stringSchema,
+    title: nullableStringSchema,
+    snippet: nullableStringSchema,
+    deep_link: stringSchema,
+    encrypted: { type: 'boolean' },
+  },
+  required: ['source_id', 'title', 'snippet', 'deep_link'],
+  additionalProperties: false,
+}
+
+const COMMENT_ITEM_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    parent_id: nullableStringSchema,
+    block_id: nullableStringSchema,
+    anchor_text: nullableStringSchema,
+    anchor_encrypted: { type: 'boolean' },
+    author: {
+      type: 'object',
+      properties: {
+        id: nullableStringSchema,
+        name: nullableStringSchema,
+        email: nullableStringSchema,
+        is_guest: { type: 'boolean' },
+      },
+      required: ['id', 'name', 'email', 'is_guest'],
+      additionalProperties: false,
+    },
+    body: nullableStringSchema,
+    encrypted: { type: 'boolean' },
+    truncated: { type: 'boolean' },
+    resolved: { type: 'boolean' },
+    resolved_at: nullableStringSchema,
+    resolved_by: {
+      type: ['object', 'null'],
+      properties: { id: stringSchema, name: nullableStringSchema },
+      required: ['id', 'name'],
+      additionalProperties: false,
+    },
+    created_at: stringSchema,
+    updated_at: stringSchema,
+  },
+  required: [
+    'id',
+    'parent_id',
+    'block_id',
+    'anchor_text',
+    'author',
+    'body',
+    'encrypted',
+    'resolved',
+    'resolved_at',
+    'resolved_by',
+    'created_at',
+    'updated_at',
+  ],
+  additionalProperties: false,
+}
+
+const SAVED_VIEW_SUMMARY_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    name: nullableStringSchema,
+    source_kind: { type: 'string', enum: ['database', 'collection'] },
+    owner_object_id: stringSchema,
+    owner_title: nullableStringSchema,
+    mode: nullableStringSchema,
+    filter_count: { type: ['integer', 'null'], minimum: 0 },
+    filter_logic: { oneOf: [{ type: 'string', enum: ['and', 'or'] }, { type: 'null' }] },
+    sort_count: { type: ['integer', 'null'], minimum: 0 },
+    group_by: nullableStringSchema,
+    visible_properties: { type: 'array', items: stringSchema },
+    encrypted: { type: 'boolean' },
+  },
+  required: [
+    'id',
+    'name',
+    'source_kind',
+    'owner_object_id',
+    'owner_title',
+    'mode',
+    'filter_count',
+    'filter_logic',
+    'sort_count',
+    'group_by',
+    'visible_properties',
+    'encrypted',
+  ],
+  additionalProperties: false,
+}
+
+const SAVED_VIEW_ROW_SCHEMA: JsonObjectSchema = {
+  type: 'object',
+  properties: {
+    id: stringSchema,
+    title: nullableStringSchema,
+    type: stringSchema,
+    icon: nullableStringSchema,
+    updated_at: nullableStringSchema,
+    properties: { type: 'object', additionalProperties: stringSchema },
+    encrypted_fields: { type: 'array', items: stringSchema },
+  },
+  required: ['id', 'title', 'type', 'icon', 'updated_at', 'properties'],
+  additionalProperties: false,
+}
+
+const CURSOR_INPUT: JsonSchema = {
+  type: 'string',
+  description: 'Opaque pagination cursor returned as next_cursor by the previous page of this exact query',
+}
+
 const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   list_workspaces: [resultSchema('workspaces', {
     workspaces: {
@@ -769,19 +941,89 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
       },
     },
   }, ['workspaces'])],
-  search_objects: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  search: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  list_objects: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  list_recent: [resultSchema('objects', { objects: { type: 'array', items: OBJECT_SUMMARY_SCHEMA } }, ['objects'])],
-  wiki_search: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
+  search_objects: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  search: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  list_objects: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  list_recent: [PAGINATED_OBJECTS_RESULT_SCHEMA],
+  wiki_search: [resultSchema('knowledge_sources', {
+    sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA },
+    next_cursor: nullableStringSchema,
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['sources', 'next_cursor'])],
   wiki_get_page: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
   wiki_related: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
-  wiki_recent: [resultSchema('knowledge_sources', { sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA } }, ['sources'])],
+  wiki_recent: [resultSchema('knowledge_sources', {
+    sources: { type: 'array', items: KNOWLEDGE_SOURCE_SCHEMA },
+    note: stringSchema,
+  }, ['sources'])],
+  wiki_health: [resultSchema('knowledge_health', {
+    health: KNOWLEDGE_HEALTH_SCHEMA,
+    advice: { type: 'array', items: KNOWLEDGE_HEALTH_ADVICE_SCHEMA },
+    summary: stringSchema,
+  }, ['health', 'advice', 'summary'])],
+  wiki_reindex: [resultSchema('knowledge_reindex', {
+    reindexed_count: { type: 'integer', minimum: 0 },
+    failed_count: { type: 'integer', minimum: 0 },
+    health: KNOWLEDGE_HEALTH_SCHEMA,
+    advice: { type: 'array', items: KNOWLEDGE_HEALTH_ADVICE_SCHEMA },
+    summary: stringSchema,
+  }, ['reindexed_count', 'failed_count', 'health', 'advice', 'summary'])],
+  list_backlinks: [resultSchema('backlinks', {
+    target: {
+      type: 'object',
+      properties: { id: stringSchema, title: nullableStringSchema, type: stringSchema },
+      required: ['id', 'title', 'type'],
+      additionalProperties: false,
+    },
+    availability: { type: 'string', enum: ['available', 'encrypted_locked', 'not_indexed', 'unsupported_type', 'permission_denied'] },
+    backlinks: { type: 'array', items: BACKLINK_ITEM_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['target', 'availability', 'backlinks', 'next_cursor', 'total'])],
+  list_comments: [resultSchema('comments', {
+    object: {
+      type: 'object',
+      properties: { id: stringSchema, title: nullableStringSchema, type: stringSchema },
+      required: ['id', 'title', 'type'],
+      additionalProperties: false,
+    },
+    comments: { type: 'array', items: COMMENT_ITEM_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['object', 'comments', 'next_cursor', 'total'])],
+  list_saved_views: [resultSchema('saved_views', {
+    views: { type: 'array', items: SAVED_VIEW_SUMMARY_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    note: stringSchema,
+  }, ['views', 'next_cursor', 'total'])],
+  run_saved_view: [resultSchema('saved_view_rows', {
+    view: SAVED_VIEW_SUMMARY_SCHEMA,
+    availability: { type: 'string', enum: ['available', 'encrypted_locked'] },
+    rows: { type: 'array', items: SAVED_VIEW_ROW_SCHEMA },
+    next_cursor: nullableStringSchema,
+    total: { type: 'integer', minimum: 0 },
+    remaining: { type: 'integer', minimum: 1 },
+    unevaluated_filters: { type: 'array', items: stringSchema },
+    note: stringSchema,
+  }, ['view', 'availability', 'rows', 'next_cursor', 'total'])],
   get_object: [resultSchema('object', {
     object: OBJECT_SUMMARY_SCHEMA,
     updated_at: stringSchema,
     availability: { type: 'string', enum: ['available', 'empty', 'encrypted_locked', 'permission_denied', 'not_found', 'unavailable'] },
     content: nullableStringSchema,
+    total_chars: { type: 'integer', minimum: 0 },
+    truncated: { type: 'boolean' },
+    offset: { type: 'integer', minimum: 0 },
+    next_offset: { type: ['integer', 'null'], minimum: 0 },
+    section: stringSchema,
+    fields: { type: 'array', items: { type: 'string', enum: [...GET_OBJECT_FIELDS] } },
     properties: { type: 'object', additionalProperties: stringSchema },
     computed_properties: {
       type: 'object',
@@ -800,11 +1042,6 @@ const RESULT_SCHEMAS: Readonly<Record<string, JsonObjectSchema[]>> = {
   }, [
     'object',
     'updated_at',
-    'availability',
-    'content',
-    'properties',
-    'computed_properties',
-    'computed_properties_status',
   ])],
   list_workspace_members: [resultSchema('members', {
     members: {
@@ -1092,60 +1329,65 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'search_objects',
-    description: 'Search for objects (pages, notes, tasks, etc.) in the workspace by title keyword.',
+    description: 'Search for objects (pages, notes, tasks, etc.) in the workspace by title keyword. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keyword to search for in object titles' },
         type: { type: 'string', description: 'Optional object type filter (page, note, task, etc.)' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 10, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
   },
   {
     name: 'search',
-    description: 'Deprecated: alias for search_objects, scheduled for removal in the next minor release. Use search_objects instead. Search workspace objects by title keyword.',
+    description: 'Deprecated: alias for search_objects, scheduled for removal in the next minor release. Use search_objects instead. Search workspace objects by title keyword. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keyword to search for in object titles' },
         type: { type: 'string', description: 'Optional object type filter (page, note, task, etc.)' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 10, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
   },
   {
     name: 'list_objects',
-    description: 'List objects in the workspace, optionally filtered by type.',
+    description: 'List objects in the workspace, optionally filtered by type. Supports stable cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         type: { type: 'string', description: 'Optional object type to filter by' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20)' },
+        cursor: CURSOR_INPUT,
       },
     },
   },
   {
     name: 'list_recent',
-    description: 'List the most recently updated objects in the workspace.',
+    description: 'List the most recently updated objects in the workspace. Supports stable cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         type: { type: 'string', description: 'Optional object type to filter by' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20)' },
+        cursor: CURSOR_INPUT,
       },
     },
   },
   {
     name: 'wiki_search',
-    description: 'Search workspace knowledge and return citation-ready sources.',
+    description: 'Search workspace knowledge and return citation-ready sources. Supports cursor pagination via next_cursor.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query to run against workspace knowledge' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results to return (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
       },
       required: ['query'],
     },
@@ -1185,13 +1427,103 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
     },
   },
   {
+    name: 'wiki_health',
+    description: 'Inspect workspace knowledge-index health (status, indexed/eligible/stale counts, embedding state) and plain-language recovery advice.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'wiki_reindex',
+    description: 'Repair stale or unindexed workspace knowledge documents (up to 25 per call) and return the reindexed count with refreshed health. Safe to repeat.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'list_backlinks',
+    description: 'List readable workspace objects that link to a target object, with a short snippet around each link. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Target object ID to find backlinks for' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum backlinks per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_snippet_chars: { type: 'integer', minimum: 20, maximum: 500, description: 'Maximum characters per backlink snippet (default 120, max 500)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_comments',
+    description: 'List comments on an object with author, timestamps, resolution state, and anchored block text. Encrypted comment bodies are flagged and never shown. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Object ID whose comments to list' },
+        include_resolved: { type: 'boolean', description: 'Include resolved comment threads (default true)' },
+        block_id: { type: 'string', description: 'Optional block ID to filter comments anchored to one block' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum comments per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_body_chars: { type: 'integer', minimum: 50, maximum: 10000, description: 'Maximum characters per comment body (default 2000, max 10000)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_saved_views',
+    description: 'List saved views configured on database and collection objects in the workspace. Encrypted view configs are flagged, not exposed. Supports cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_kind: { type: 'string', enum: ['database', 'collection'], description: 'Optional filter: database or collection' },
+        owner_object_id: { type: 'string', description: 'Optional database or collection object ID to inspect' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum saved views per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+      },
+    },
+  },
+  {
+    name: 'run_saved_view',
+    description: 'Execute a saved database or collection view query (filters, relative dates, sorts) and return bounded matching rows with cursor pagination. Encrypted values are flagged, not shown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        view_id: { type: 'string', description: 'Saved view ID returned by list_saved_views' },
+        owner_object_id: { type: 'string', description: 'Optional database or collection object ID (selects its default view if view_id and name are omitted)' },
+        name: { type: 'string', description: 'Optional saved view name (case-insensitive)' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum rows per page (default 20, max 50)' },
+        cursor: CURSOR_INPUT,
+        max_value_chars: { type: 'integer', minimum: 20, maximum: 10000, description: 'Maximum characters per property value (default 500, max 10000)' },
+      },
+    },
+  },
+  {
     name: 'get_object',
-    description: 'Get the content, details, and properties of a specific object by its ID. Pass format: "markdown" to read editor content as Markdown instead of plain text.',
+    description: 'Get metadata, properties, and/or bounded content of a specific object by ID. Supports max_chars, offset, section heading selection, and field filtering. Use format: "markdown" to preserve supported formatting.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'The object ID' },
         format: { type: 'string', enum: ['text', 'markdown'], description: 'Output format for content: "text" (default, plain text) or "markdown".' },
+        max_chars: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_GET_OBJECT_MAX_CHARS,
+          description: `Maximum content characters to return (default ${DEFAULT_GET_OBJECT_MAX_CHARS}, max ${MAX_GET_OBJECT_MAX_CHARS})`,
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_GET_OBJECT_OFFSET,
+          description: 'Character offset into the content (or selected section) to resume reading from (default 0)',
+        },
+        section: {
+          type: 'string',
+          description: 'Optional heading title to extract just that section before applying offset and max_chars',
+        },
+        fields: {
+          type: 'array',
+          items: { type: 'string', enum: [...GET_OBJECT_FIELDS] },
+          minItems: 1,
+          description: 'Optional subset of fields to fetch and return: metadata, properties, content (default: all three)',
+        },
       },
       required: ['id'],
     },
@@ -2001,7 +2333,19 @@ export function getMcpToolCoverageAudit(): McpToolCoverageAudit {
         id: 'knowledge',
         label: 'Knowledge search and source lookup',
         status: 'covered',
-        implementedTools: ['wiki_search', 'wiki_get_page', 'wiki_related', 'wiki_recent', 'get_object'],
+        implementedTools: [
+          'wiki_search',
+          'wiki_get_page',
+          'wiki_related',
+          'wiki_recent',
+          'wiki_health',
+          'wiki_reindex',
+          'list_backlinks',
+          'list_comments',
+          'list_saved_views',
+          'run_saved_view',
+          'get_object',
+        ],
         missingTools: [],
       },
       {

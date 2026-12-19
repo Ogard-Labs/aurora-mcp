@@ -4,8 +4,8 @@ import {
   getObject,
   getWorkspaceKnowledgeHealthServer,
   listObjectsPage,
-  type WorkspaceKnowledgeHealth,
 } from './auroraClient.js'
+import type { WorkspaceKnowledgeHealth } from './wikiHealth.js'
 import type { AuroraConnectionContext } from './contracts.js'
 import { auroraRoute } from './auroraContract.js'
 import { redactSensitiveText, sanitizeApiOrigin } from './diagnostics.js'

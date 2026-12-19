@@ -1,5 +1,10 @@
 import type { ToolErrorCode, ToolErrorResult } from './contracts.js'
-import { EMAIL_VERIFICATION_REQUIRED_CODE, WRITE_REFUSED_CODE } from './auroraContract.js'
+import {
+  EMAIL_VERIFICATION_REQUIRED_CODE,
+  MCP_GRANT_DENIED_CODE,
+  MCP_WORKSPACE_REQUIRED_CODE,
+  WRITE_REFUSED_CODE,
+} from './auroraContract.js'
 
 export class AuroraApiError extends Error {
   constructor(
@@ -59,12 +64,21 @@ const PUBLIC_ERROR_MESSAGES: Record<Exclude<ToolErrorCode, 'rate_limited' | 'con
  * credentials alike), and a 403 that refuses a write the caller's role may read but
  * not change (auroradocs #1519).
  */
-export { EMAIL_VERIFICATION_REQUIRED_CODE, WRITE_REFUSED_CODE }
+export {
+  EMAIL_VERIFICATION_REQUIRED_CODE,
+  MCP_GRANT_DENIED_CODE,
+  MCP_WORKSPACE_REQUIRED_CODE,
+  WRITE_REFUSED_CODE,
+}
 
 const EMAIL_VERIFICATION_REQUIRED_MESSAGE =
   'Confirm your email address to use AuroraCloud: open the link Aurora emailed you, or request a new one from the Aurora sign-in screen. Then retry.'
 const WRITE_REFUSED_MESSAGE =
   'Your role in this workspace does not allow changing this. Ask a workspace owner for edit access.'
+const MCP_GRANT_DENIED_MESSAGE =
+  'This MCP credential grant does not allow this operation in the selected workspace. Check the grant scopes and workspace role in Aurora settings.'
+const MCP_WORKSPACE_REQUIRED_MESSAGE =
+  'An explicit granted workspace_id or workspace_alias is required for this AuroraCloud request.'
 const GONE_MESSAGE =
   'This AuroraCloud resource is no longer available. It was retired; update the Aurora MCP server to the latest version.'
 
@@ -75,6 +89,12 @@ function specificApiError(error: AuroraApiError): ToolErrorResult | null {
   }
   if (error.status === 403 && error.code === WRITE_REFUSED_CODE) {
     return { type: 'error', code: 'permission_denied', message: WRITE_REFUSED_MESSAGE, retryable: false }
+  }
+  if (error.status === 403 && error.code === MCP_GRANT_DENIED_CODE) {
+    return { type: 'error', code: 'permission_denied', message: MCP_GRANT_DENIED_MESSAGE, retryable: false }
+  }
+  if (error.status === 400 && error.code === MCP_WORKSPACE_REQUIRED_CODE) {
+    return { type: 'error', code: 'invalid_input', message: MCP_WORKSPACE_REQUIRED_MESSAGE, retryable: false }
   }
   if (error.status === 410) {
     return { type: 'error', code: 'not_found', message: GONE_MESSAGE, retryable: false }

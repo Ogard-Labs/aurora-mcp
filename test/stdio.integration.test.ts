@@ -329,6 +329,7 @@ test('an external stdio client can list and invoke the MCP coverage tool', async
     assert.deepEqual(recordResult.structuredContent, {
       type: 'objects',
       objects: [{ id: 'record-test', title: recordTitle, type: 'page', icon: null }],
+      next_cursor: null,
     })
 
     assert.deepEqual(requests.map(({ path }) => path), [
@@ -415,7 +416,7 @@ test('client credentials discover granted workspaces without a default workspace
       }],
     })
     const objects = await client.callTool({ name: 'list_objects', arguments: { workspace_alias: 'test-space-test', limit: 1 } })
-    assert.deepEqual(objects.structuredContent, { type: 'objects', objects: [] })
+    assert.deepEqual(objects.structuredContent, { type: 'objects', objects: [], next_cursor: null })
     assert.deepEqual(requests, [
       '/api/mcp/workspaces',
       '/api/mcp/workspaces',

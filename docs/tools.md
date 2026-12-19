@@ -73,9 +73,9 @@ when `meta` is excluded.
 | `core` | Workspace discovery, members, object search, lookup, and object CRUD | `list_workspaces`, `list_workspace_members`, `search_objects`, `search`, `list_objects`, `list_recent`, `get_object`, `create_object`, `update_object`, `update_object_title`, `set_content`, `append_block`, `append_to_daily_note`, `set_property`, `delete_object`, `restore_object` |
 | `tasks` | Task lists, statuses, filtered task queries, and task mutations | `list_task_lists`, `list_task_statuses`, `list_tasks`, `get_task`, `create_task`, `quick_add_task`, `create_tasks`, `update_task` |
 | `planning` | Week planning and Canvas reading/creation | `list_week_plan`, `schedule_task_block`, `read_canvas`, `create_canvas` |
-| `knowledge` | Workspace wiki search and source lookup | `wiki_search`, `wiki_get_page`, `wiki_related`, `wiki_recent` |
+| `knowledge` | Workspace wiki search and source lookup | `wiki_search`, `wiki_get_page`, `wiki_related`, `wiki_recent`, `wiki_health`, `wiki_reindex`, `list_backlinks`, `list_comments` |
 | `projects` | Bounded project resume packets and change cursors | `get_project_context`, `list_project_changes` |
-| `databases` | Custom object types and additive schema planning | `list_object_types`, `plan_custom_database`, `apply_custom_database_plan`, `update_object_type` |
+| `databases` | Custom object types and additive schema planning | `list_object_types`, `plan_custom_database`, `apply_custom_database_plan`, `update_object_type`, `list_saved_views`, `run_saved_view` |
 | `templates` | Reusable workspace templates | `list_templates`, `create_template`, `create_from_template` |
 | `obsidian` | Local read-only Obsidian vault analysis and consent-gated import | `analyze_obsidian_vault`, `get_obsidian_import_plan`, `import_obsidian_vault`, `get_obsidian_import_status` |
 | `artifacts` | ADR-46 visual artifacts and presentation decks | `get_artifact_capabilities`, `create_artifact`, `update_artifact`, `create_presentation`, `update_presentation` |
@@ -115,15 +115,21 @@ including object lookup and startup membership verification.
 | Tool | What it does | Scopes |
 | --- | --- | --- |
 | `list_workspaces` | List only the workspaces independently granted to a client credential. Re-reads the live grant set from AuroraCloud. | Client credential; no workspace selector |
-| `search_objects` | Search object titles, optionally by type. | `read:objects` |
-| `search` | **Deprecated** (scheduled for removal in the next minor release): alias for `search_objects`. Use `search_objects` instead. | `read:objects` |
-| `list_objects` | List object metadata, optionally by type. Internal `task_list`/`workspace_config` objects are never listed. | `read:objects` |
-| `list_recent` | List recently updated objects. | `read:objects` |
-| `wiki_search` | Search workspace knowledge and return source records. | `read:objects`, `search` |
+| `search_objects` | Search object titles, optionally by type. Supports opaque cursor pagination (`cursor`, `next_cursor`). | `read:objects` |
+| `search` | **Deprecated** (scheduled for removal in the next minor release). Use `search_objects` instead. Supports opaque cursor pagination (`cursor`, `next_cursor`). | `read:objects` |
+| `list_objects` | List object metadata, optionally by type. Internal `task_list`/`workspace_config` objects are never listed. Supports stable cursor pagination (`cursor`, `next_cursor`). | `read:objects` |
+| `list_recent` | List recently updated objects. Supports stable cursor pagination (`cursor`, `next_cursor`). | `read:objects` |
+| `wiki_search` | Search workspace knowledge and return source records. Supports cursor pagination (`cursor`, `next_cursor`) and adds a `note` pointing to `wiki_health` when empty/sparse and the index is stale or unavailable. | `read:objects`, `search` |
 | `wiki_get_page` | Read one source; the client can omit full text from its result. | `read:objects`, `read:content` |
 | `wiki_related` | Find sources related to an object. | `read:objects`, `search` |
-| `wiki_recent` | List recently updated readable sources. | `read:objects` |
-| `get_object` | Return one object's metadata, stored properties, readable content (plain text by default, or Markdown with `format: "markdown"`), and explicit unavailable states for computed fields that require trusted local evaluation. Its `updated_at` is the revision to pass back as `expected_updated_at`. | `read:objects`, `read:content` |
+| `wiki_recent` | List recently updated readable sources. Adds a `note` pointing to `wiki_health` when empty/sparse and the index is stale or unavailable. | `read:objects` |
+| `wiki_health` | Inspect workspace knowledge-index health (status, indexed/eligible/stale counts, embedding state) and plain-language recovery advice for each recovery action. | `read:objects` |
+| `wiki_reindex` | Repair stale or unindexed workspace knowledge documents (up to 25 per call) and return the reindexed count with refreshed health. Safe to repeat (`idempotentHint: true`, non-destructive). | `write:objects` (non-viewer role) |
+| `list_backlinks` | List readable objects that link to a target object, with a short snippet around each link and cursor pagination. Flags encrypted linking pages without exposing ciphertext. | `read:objects`, `read:content` |
+| `list_comments` | List comments on an object with author, timestamps, thread resolution state, and anchored block text. Flags encrypted comment bodies and anchors without exposing ciphertext. Supports cursor pagination. | `read:objects`, `read:content` |
+| `list_saved_views` | List saved views configured on workspace database and collection objects with cursor pagination. Flags encrypted view configs without exposing ciphertext. | `read:objects`, `read:content` |
+| `run_saved_view` | Execute a saved database or collection view query (filters, relative date tokens, sorts) and return bounded matching rows with cursor pagination. Flags encrypted values and suppresses stored computed shadows. | `read:objects`, `read:content` |
+| `get_object` | Return one object's metadata, stored properties, bounded readable content (plain text or `format: "markdown"`, `max_chars`, `offset`, `section`, `fields`), and explicit unavailable states for computed fields that require trusted local evaluation. Its `updated_at` is the revision to pass back as `expected_updated_at` (include `properties` when using it for guarded writes). | `read:objects`; add `read:content` when reading content |
 | `list_workspace_members` | List members and roles in the token workspace. | `read:objects` |
 | `list_task_lists` | List task lists (Aurora's `task_list` objects, plus lists not yet converted from the legacy table). End-to-end encrypted list names are counted, not shown. | `read:objects`, `read:tasks` |
 | `list_task_statuses` | Return the workspace's task statuses with their group (`todo`, `inProgress`, `done`), or Aurora's built-ins when the workspace's own cannot be read. | `read:objects`, `read:tasks` |
@@ -167,6 +173,63 @@ including object lookup and startup membership verification.
 | `set_property` | Set a generic object property. | `read:objects`, `write:objects` |
 | `delete_object` | Soft-delete an object to trash. | `read:objects`, `write:objects` |
 | `restore_object` | Restore a soft-deleted object; reports whether the state changed. | `read:objects`, `write:objects` |
+
+### Cursor pagination and bounded reads
+
+`list_objects`, `list_recent`, `search_objects`, `search`, `wiki_search`,
+`list_backlinks`, `list_comments`, `list_saved_views`, and `run_saved_view`
+accept an optional opaque `cursor` and return `next_cursor` (`string | null`)
+plus an optional `remaining` count. Cursors encode the query fingerprint, sort
+order, page/offset, and a snapshot `updated_at` ceiling captured on page 1, so
+new edits do not shift later pages and a cursor from one query or workspace is
+rejected if reused on another. Text output ends with `… N more (use cursor …)`
+when more pages remain.
+
+Note on current AuroraCloud search limits: `GET /api/knowledge/workspaces/:workspaceId/search`
+currently caps ranked results at 50 per query without a server-side `offset`, so
+`wiki_search`, `search_objects`, and `search` paginate stably within that
+50-result window on current AuroraCloud servers; `list_objects`, `list_recent`,
+`list_backlinks`, `list_comments`, `list_saved_views`, and `run_saved_view`
+page stably past 50 items.
+
+`get_object` bounds content output to prevent large pages from filling agent
+context:
+
+- `max_chars` (default `20000`, max `200000`): maximum content characters returned per call.
+- `offset` (default `0`): character offset to resume reading from.
+- `section`: heading title to extract just that section (up to the next heading of the same or higher level) before applying `offset` and `max_chars`.
+- `fields`: optional subset array (`metadata`, `properties`, `content`; default all three). Omitting `content` skips content fetches and `read:content`; omitting `properties` skips property fetches.
+
+When content is sliced, the structured result sets `truncated: true`,
+`total_chars`, and `next_offset`, and text output ends with
+`… truncated (N of M chars, use offset K)`. Small objects read with defaults
+return their full content with `truncated: false` and unchanged text formatting.
+
+### Knowledge index health, backlinks, comments, and saved views
+
+- `wiki_health` inspects AuroraCloud's knowledge index status (`current`,
+  `indexing`, `stale`, `disabled`, `encrypted_locked`, `provider_missing`,
+  `offline_unavailable`, `unsupported`) and returns plain-language advice for
+  each recovery action (`none`, `reindex`, `open_settings`, `unlock_workspace`).
+- `wiki_reindex` repairs up to 25 stale or unindexed objects per call and
+  returns `reindexed_count`, `failed_count`, and the refreshed health snapshot.
+  It requires `write:objects` and a non-viewer role, and is safe to repeat.
+- `wiki_search` (on page 1) and `wiki_recent` perform at most one best-effort
+  health check when results are empty or sparse (`<= 2` items) and attach a
+  short `note` pointing to `wiki_health` only when the index is stale or
+  unavailable.
+- `list_backlinks` reads server-computed backlinks (currently covering note-like
+  types `page`, `note`, `daily`, and `task` on AuroraCloud; database
+  `relation_edges` are not exposed to MCP tokens) and fetches one bounded
+  content batch per page to extract link snippets, flagging encrypted linking
+  pages without leaking ciphertext.
+- `list_comments` reads non-deleted comments on an object with member/guest
+  author resolution, thread resolution inheritance (`include_resolved`), and
+  anchored block text (`block_id`), flagging encrypted bodies and anchors.
+- `list_saved_views` and `run_saved_view` inspect and evaluate saved views on
+  workspace `database` and `collection` objects (including relative date tokens
+  such as `@today` and `@thisWeek`), flagging encrypted configs/values and
+  suppressing stored computed (`formula`/`rollup`) shadow values.
 
 ### Revisions and dry runs
 
@@ -278,7 +341,7 @@ rename a type or clear its icon or colour.
 Clients that confirm destructive calls ask before these run. Tools that only add
 (`create_object`, `create_task`, `quick_add_task`, `create_tasks`,
 `create_artifact`, `create_presentation`,
-`create_canvas`, `append_block`, `append_to_daily_note`, `restore_object`,
+`create_canvas`, `append_block`, `append_to_daily_note`, `restore_object`, `wiki_reindex`,
 `import_obsidian_vault`) are not marked destructive. `openWorldHint` is `false` for every tool, since each one works on
 the person's own workspace or local vault.
 

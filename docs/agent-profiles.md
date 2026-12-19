@@ -14,6 +14,7 @@ Use exactly these tools for a project-resume profile:
 - `wiki_search`
 - `wiki_get_page`
 - `wiki_related`
+- `wiki_health`, `list_backlinks`, `list_comments`, `list_saved_views`, and `run_saved_view` when the profile needs index diagnostics, links, reviewer comments, or saved-view queries (all read-only; backlinks, comments, and saved views also need `read:content`)
 - `list_tasks` and `get_task`, when the profile answers task questions (needs `read:tasks`)
 
 Do not enable write tools in the resume profile. In particular, do not add

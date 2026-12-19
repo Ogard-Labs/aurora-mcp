@@ -228,7 +228,7 @@ test('MCP server enforces toolsets and read-only mode on tools/list and tools/ca
     const listed = await client.listTools()
     assert.deepEqual(
       listed.tools.map((tool) => tool.name).sort(),
-      ['get_project_context', 'list_project_changes', 'wiki_get_page', 'wiki_recent', 'wiki_related', 'wiki_search'],
+      ['get_project_context', 'list_backlinks', 'list_comments', 'list_project_changes', 'wiki_get_page', 'wiki_health', 'wiki_recent', 'wiki_related', 'wiki_search'],
     )
 
     const blockedWrite = await client.callTool({
