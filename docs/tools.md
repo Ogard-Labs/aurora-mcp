@@ -12,24 +12,34 @@ the approval-gated custom-database and Obsidian workflows.
 
 ## Prompts, resources, and completions
 
-The server exposes the static resource `aurora://guides/artifacts` and the
-workspace-scoped template `aurora://workspaces/{workspaceId}/guides/artifacts`
-for Aurora's visual authoring contract (24 host CSS tokens such as `--content-bg`
-and `--surface`, artifact tiers `static-design` and `running-design`, zero-egress
-sandbox rules, 14 presentation layouts, and live E2EE
-status), alongside `aurora://workspaces/{workspaceId}/projects/{projectId}/context`
-for project context. Guided prompts cover project resumption (`resume_project`),
-custom databases (`custom_database_design`), templates (`template_instantiation`),
-Obsidian imports (`obsidian_import`), and visual authoring
-(`create-visual-artifact`, `create-interactive-tool`, `create-visual-deck`).
+The server exposes static reference resources for visual authoring and catalog
+documentation:
+
+- `aurora://guides/artifacts` (and the workspace-scoped template
+  `aurora://workspaces/{workspaceId}/guides/artifacts`) for Aurora's visual
+  authoring contract (24 host CSS tokens such as `--content-bg` and
+  `--surface`, artifact tiers `static-design` and `running-design`, zero-egress
+  sandbox rules, 14 presentation layouts, and live E2EE status)
+- `aurora://guides/tool-coverage` for implemented tool coverage and gaps
+- `aurora://guides/workflow-recipes` for machine-readable workflow recipes
+- `aurora://guides/custom-database-recipes` for starter custom-database schemas
+
+Alongside `aurora://workspaces/{workspaceId}/projects/{projectId}/context` for
+project context, these static reference resources remain readable even when the
+`meta` toolset is excluded from `AURORA_MCP_TOOLSETS`. Guided prompts cover
+project resumption (`resume_project`), custom databases
+(`custom_database_design`), templates (`template_instantiation`), Obsidian
+imports (`obsidian_import`), visual authoring (`create-visual-artifact`,
+`create-interactive-tool`, `create-visual-deck`), and static reference lookup
+(`mcp_tool_coverage`, `mcp_workflow_recipes`, `custom_database_recipes`).
 
 The server advertises MCP argument completions for prompt and resource-template
 arguments. Supported suggestions include granted workspace IDs/aliases,
-project IDs/titles, custom-database recipe IDs, existing object-type IDs/names,
-template IDs/titles, artifact `theme_mode` values, and presentation `theme`
-values. Dynamic suggestions require a previously resolved
-workspace argument in completion context and never cross workspace grants.
-Results are filtered and capped at 100 values.
+project IDs/titles, custom-database recipe IDs, workflow/database `recipe_id`
+values, existing object-type IDs/names, template IDs/titles, artifact
+`theme_mode` values, and presentation `theme` values. Dynamic suggestions
+require a previously resolved workspace argument in completion context and never
+cross workspace grants. Results are filtered and capped at 100 values.
 When a bounded backend page is not exhaustive, the completion sets `hasMore`
 and omits an unknowable exact total so the client can ask the user to narrow the
 typed fragment.
@@ -37,6 +47,39 @@ typed fragment.
 The protocol does not define completion requests for raw tool input schemas.
 Direct tool callers should use `list_workspaces`, `list_object_types`,
 `list_templates`, and bounded project discovery instead.
+
+## Toolsets and read-only mode
+
+By default the server exposes every toolset so existing configurations keep
+working unchanged. To shrink the catalog sent to an agent or enforce a
+read-only boundary at the server process:
+
+- `AURORA_MCP_TOOLSETS`: comma-separated list of toolset names below (or `all`;
+  unset or empty enables all toolsets). Unknown names or empty entries fail
+  startup before connecting to AuroraCloud.
+- `AURORA_MCP_READ_ONLY`: set to `1` (or `true`) to hide every write tool from
+  `tools/list` and refuse calls to write tools with `permission_denied`. Set to
+  `0` (or `false`, or leave unset) for normal read/write tool exposure.
+
+Both settings are enforced on `tools/list` and `tools/call`: calling a hidden or
+read-only-blocked tool returns a clear `permission_denied` error before any
+workspace lookup or AuroraCloud request. Static reference resources
+(`aurora://guides/tool-coverage`, `aurora://guides/workflow-recipes`,
+`aurora://guides/custom-database-recipes`) and prompts remain available even
+when `meta` is excluded.
+
+| Toolset | Purpose | Tools |
+| --- | --- | --- |
+| `core` | Workspace discovery, members, object search, lookup, and object CRUD | `list_workspaces`, `list_workspace_members`, `search_objects`, `search`, `list_objects`, `list_recent`, `get_object`, `create_object`, `update_object`, `update_object_title`, `set_content`, `append_block`, `set_property`, `delete_object`, `restore_object` |
+| `tasks` | Task lists, statuses, filtered task queries, and task mutations | `list_task_lists`, `list_task_statuses`, `list_tasks`, `get_task`, `create_task`, `update_task` |
+| `planning` | Week planning and Canvas reading/creation | `list_week_plan`, `schedule_task_block`, `read_canvas`, `create_canvas` |
+| `knowledge` | Workspace wiki search and source lookup | `wiki_search`, `wiki_get_page`, `wiki_related`, `wiki_recent` |
+| `projects` | Bounded project resume packets and change cursors | `get_project_context`, `list_project_changes` |
+| `databases` | Custom object types and additive schema planning | `list_object_types`, `plan_custom_database`, `apply_custom_database_plan`, `update_object_type` |
+| `templates` | Reusable workspace templates | `list_templates`, `create_template`, `create_from_template` |
+| `obsidian` | Local read-only Obsidian vault analysis and consent-gated import | `analyze_obsidian_vault`, `get_obsidian_import_plan`, `import_obsidian_vault`, `get_obsidian_import_status` |
+| `artifacts` | ADR-46 visual artifacts and presentation decks | `get_artifact_capabilities`, `create_artifact`, `update_artifact`, `create_presentation`, `update_presentation` |
+| `meta` | Static documentation tools for clients without MCP resource or prompt support | `get_mcp_tool_coverage`, `get_mcp_workflow_recipes`, `get_custom_database_recipes` |
 
 ## Scope catalog
 
@@ -73,7 +116,7 @@ including object lookup and startup membership verification.
 | --- | --- | --- |
 | `list_workspaces` | List only the workspaces independently granted to a client credential. Re-reads the live grant set from AuroraCloud. | Client credential; no workspace selector |
 | `search_objects` | Search object titles, optionally by type. | `read:objects` |
-| `search` | Alias for `search_objects`. | `read:objects` |
+| `search` | **Deprecated** (scheduled for removal in the next minor release): alias for `search_objects`. Use `search_objects` instead. | `read:objects` |
 | `list_objects` | List object metadata, optionally by type. Internal `task_list`/`workspace_config` objects are never listed. | `read:objects` |
 | `list_recent` | List recently updated objects. | `read:objects` |
 | `wiki_search` | Search workspace knowledge and return source records. | `read:objects`, `search` |
@@ -114,7 +157,7 @@ including object lookup and startup membership verification.
 | `create_object` | Create a non-task object. Refuses `task`, internal `task_list`/`workspace_config` and retired `research_*` types. | `read:objects`, `write:objects` |
 | `create_task` | Create a task and its task properties. | `read:objects`, `write:tasks`, `write:objects` |
 | `update_task` | Update fields on an existing task. Completing a recurring task creates its next occurrence, as Aurora does. | `read:objects`, `read:tasks`, `write:tasks`, `write:objects` |
-| `update_object_title` | Rename an object. | `read:objects`, `write:objects` |
+| `update_object_title` | **Deprecated** (scheduled for removal in the next minor release): rename an object. Use `update_object` instead. | `read:objects`, `write:objects` |
 | `update_object` | Rename an object and/or replace its plain-text content. | `read:objects`, `write:objects`; also `read:content`, `write:content` when replacing content |
 | `set_content` | Replace an object's content with plain text. | `read:objects`, `read:content`, `write:content` |
 | `append_block` | Append plain-text paragraphs to an object. | `read:objects`, `read:content`, `write:content` |

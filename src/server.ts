@@ -19,6 +19,7 @@ import {
 } from './mcpSurfaces.js'
 import { executeToolCall, toMcpToolCallResult } from './tools.js'
 import { getToolDefinitions } from './toolCatalog.js'
+import { filterToolDefinitions, resolveToolSelection, type ToolSelection } from './toolSelection.js'
 import { SERVER_VERSION } from './version.js'
 import type { AuroraConnectionContext } from './contracts.js'
 import { buildObsidianConsentElicitation, ObsidianElicitationRequired } from './obsidian/consent.js'
@@ -43,12 +44,21 @@ function withCacheHint<T extends object>(
   return { ...result, ...hint }
 }
 
-export function createAuroraMcpServer(context: AuroraConnectionContext): Server {
+export type AuroraMcpServerOptions = {
+  toolSelection?: ToolSelection
+  env?: Record<string, string | undefined>
+}
+
+export function createAuroraMcpServer(
+  context: AuroraConnectionContext,
+  options: AuroraMcpServerOptions = {},
+): Server {
+  const toolSelection = options.toolSelection ?? resolveToolSelection(options.env ?? process.env)
   const server = new Server(
     { name: 'auroradocs-mcp', version: SERVER_VERSION },
     {
       capabilities: { tools: {}, prompts: {}, resources: {}, completions: {} },
-      instructions: getAuroraServerInstructions(),
+      instructions: getAuroraServerInstructions(toolSelection),
       cacheHints: {
         'tools/list': LIST_CACHE,
         'prompts/list': LIST_CACHE,
@@ -65,7 +75,7 @@ export function createAuroraMcpServer(context: AuroraConnectionContext): Server 
     : undefined
 
   server.setRequestHandler('tools/list', async (_request, ctx) => withCacheHint({
-    tools: getToolDefinitions(),
+    tools: filterToolDefinitions(getToolDefinitions(), toolSelection),
   }, ctx, LIST_CACHE))
 
   server.setRequestHandler('completion/complete', async (request, _ctx) => {
@@ -83,6 +93,7 @@ export function createAuroraMcpServer(context: AuroraConnectionContext): Server 
     const progressToken = ctx.mcpReq._meta?.progressToken
     try {
       const result = await executeToolCall(name, (args ?? {}) as Record<string, unknown>, context, {
+        toolSelection,
         refreshClientGrants,
         reportProgress: progressToken === undefined
           ? undefined

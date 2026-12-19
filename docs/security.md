@@ -26,6 +26,12 @@ fingerprint, not a recoverable raw value. Keep the token in a local client
 configuration or trusted secret store, restrict access to that file, and do not
 reuse one token across unrelated clients.
 
+For local least-privilege defense in depth, set `AURORA_MCP_TOOLSETS` to limit
+which tool groups are exposed and `AURORA_MCP_READ_ONLY=1` to hide and refuse
+every write tool on both `tools/list` and `tools/call`. Invalid values fail
+startup closed. These local filters narrow the agent surface and complement —
+never replace — AuroraCloud token scopes and role checks.
+
 ## Transport boundary
 
 The package runs locally over stdio. It does not listen on a network port and

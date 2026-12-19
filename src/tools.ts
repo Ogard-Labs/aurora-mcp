@@ -81,6 +81,7 @@ import {
 import type { McpCanvasReadResult, McpWeekPlan } from './planningTools.js'
 import { getMcpToolCoverageAudit, getMcpWorkflowRecipes } from './toolCatalog.js'
 import type { McpToolCoverageAudit, McpWorkflowRecipe } from './toolCatalog.js'
+import { getToolAccessError, type ToolSelection } from './toolSelection.js'
 import { readBoundedInteger, readWorkspaceSelector } from './input.js'
 import {
   ARTIFACT_RUNTIME_LIBS,
@@ -373,6 +374,7 @@ export type McpToolCallResult = {
 }
 
 export type ToolExecutionOptions = {
+  toolSelection?: ToolSelection
   requestObsidianImportConsent?: ObsidianConsentRequest
   runObsidianImport?: (stored: StoredObsidianImportPlan, batchSize: number) => Promise<ObsidianImportBatchResult>
   now?: () => Date
@@ -930,6 +932,8 @@ export async function executeToolCall(
   options: ToolExecutionOptions = {},
 ): Promise<ToolResult> {
   try {
+    const accessError = options.toolSelection ? getToolAccessError(name, options.toolSelection) : null
+    if (accessError) return accessError
     const context = normalizeConnectionContext(connection)
     if (name === 'list_workspaces') {
       await refreshClientGrants(context, options)

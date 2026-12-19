@@ -18,13 +18,24 @@
  *   AURORA_API_TOKEN     AuroraCloud bearer token (`aur_mcp_client_...` recommended)
  *   AURORA_API_EMAIL     AuroraCloud user email (legacy/dev fallback)
  *   AURORA_API_PASSWORD  AuroraCloud user password (legacy/dev fallback)
+ *   AURORA_MCP_TOOLSETS  Optional comma-separated toolsets to expose (default: all)
+ *   AURORA_MCP_READ_ONLY Set to 1/true to hide and refuse all write tools
  */
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import { authenticate } from './auroraClient.js'
 import { startupAuthFailureMessage } from './errors.js'
 import { createAuroraMcpServer } from './server.js'
+import { resolveToolSelection, type ToolSelection } from './toolSelection.js'
 
 async function main() {
+  let toolSelection: ToolSelection
+  try {
+    toolSelection = resolveToolSelection(process.env)
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : 'Invalid Aurora MCP tool selection configuration.'}\n`)
+    process.exit(1)
+  }
+
   let context
   try {
     context = await authenticate({
@@ -36,7 +47,7 @@ async function main() {
     process.exit(1)
   }
 
-  serveStdio(() => createAuroraMcpServer(context))
+  serveStdio(() => createAuroraMcpServer(context, { toolSelection }))
   process.stderr.write('Aurora MCP server running.\n')
 }
 

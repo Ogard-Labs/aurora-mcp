@@ -1012,7 +1012,7 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'search',
-    description: 'Alias for search_objects. Search workspace objects by title keyword.',
+    description: 'Deprecated: alias for search_objects, scheduled for removal in the next minor release. Use search_objects instead. Search workspace objects by title keyword.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1707,7 +1707,7 @@ const TOOL_DEFINITIONS: McpToolDeclaration[] = [
   },
   {
     name: 'update_object_title',
-    description: 'Update the title of an existing object.',
+    description: 'Deprecated: scheduled for removal in the next minor release. Use update_object instead. Update the title of an existing object.',
     inputSchema: {
       type: 'object',
       properties: {

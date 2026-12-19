@@ -6,6 +6,32 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Toolsets, read-only mode, and static documentation resources/prompts (#52).
+  `AURORA_MCP_TOOLSETS` accepts a comma-separated list of toolsets (`core`,
+  `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`,
+  `obsidian`, `artifacts`, `meta`; unset or `all` keeps the full catalog
+  unchanged) and `AURORA_MCP_READ_ONLY=1` hides every write tool and refuses
+  calls to them with `permission_denied`. Both are enforced on `tools/list` and
+  `tools/call`, fail startup closed on invalid values, are exposed in
+  `mcpb/manifest.json` user config, and are documented as server-enforced
+  presets in `docs/agent-profiles.md` and `docs/tools.md`. Static reference
+  content is now also served as `aurora://guides/tool-coverage`,
+  `aurora://guides/workflow-recipes`, and
+  `aurora://guides/custom-database-recipes` resources and matching prompts
+  (`mcp_tool_coverage`, `mcp_workflow_recipes`, `custom_database_recipes`),
+  while keeping the three tools in the `meta` toolset for clients without
+  resource or prompt support.
+
+- Install experience and `.mcpb` release attachments (#59). The release
+  workflow now builds `aurora.mcpb`, generates and verifies
+  `aurora.mcpb.sha256`, supports a tag-free read-only `workflow_dispatch` dry
+  run that checks attachment readiness without publishing, and attaches both
+  files to tagged GitHub Releases (`v*` tags remain the only publish trigger).
+  `README.md` links the latest `.mcpb` download, `docs/setup.md` adds Cursor
+  and VS Code sections with JSON configs and one-click install links, and
+  `scripts/docsContract.test.mjs` checks the pinned package version across
+  every install snippet and link.
+
 - AuroraCloud drift guard (#49). Every AuroraCloud data shape the server
   relies on now lives in one contract file, `src/auroraContract.ts`, with the
   auroradocs file and source text that define it. `scripts/auroraDrift.mjs`
@@ -70,6 +96,13 @@ All notable changes to this project are documented in this file.
   Obsidian import) are not.
 - `openWorldHint` is now `false` for every tool: each one works on the
   person's own Aurora workspace or local vault, not the open web.
+
+### Deprecated
+
+- `search` (alias for `search_objects`) and `update_object_title` (subset of
+  `update_object`) are deprecated and scheduled for removal in the next minor
+  release (#52). Both remain in the default catalog and continue to work until
+  then.
 
 ## [0.4.0] - 2026-10-29
 

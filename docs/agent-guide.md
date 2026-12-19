@@ -14,9 +14,15 @@ template, Obsidian, and initialization-instruction support.
    workspace operation. Use the exact `workspace_id`, or an unambiguous
    `workspace_alias`, on every later data call. A legacy `aur_mcp_` credential
    is already pinned to `AURORA_WORKSPACE_ID`.
-2. Call `get_mcp_tool_coverage` when the requested capability is uncertain and
-   `get_mcp_workflow_recipes` when selecting a supported workflow. Do not infer
-   a tool or behavior that the server does not advertise.
+2. Call `get_mcp_tool_coverage` (or read `aurora://guides/tool-coverage` / use
+   the `mcp_tool_coverage` prompt) when the requested capability is uncertain
+   and `get_mcp_workflow_recipes` (or read `aurora://guides/workflow-recipes` /
+   use the `mcp_workflow_recipes` prompt) when selecting a supported workflow.
+   Starter custom-database schemas are also available at
+   `aurora://guides/custom-database-recipes` and via the
+   `custom_database_recipes` prompt even when `meta` is omitted from
+   `AURORA_MCP_TOOLSETS`. Do not infer a tool or behavior that the server does
+   not advertise.
 3. Prefer read tools first. Show the user the relevant current state and the
    exact proposed change before any write.
 4. Scopes are independent. A write scope does not include its read counterpart,
@@ -57,7 +63,9 @@ limited to 100 values, and resolved only inside an authorized workspace:
   `workspaceId`
 - project selectors: project_id and query values for `resume_project`, plus
   resource `projectId`
-- custom databases: recipe `use_case` IDs and existing `object_type` IDs/names
+- custom databases: recipe `use_case` IDs, `recipe_id` values for
+  `mcp_workflow_recipes` and `custom_database_recipes`, and existing
+  `object_type` IDs/names
 - templates: IDs and titles for the `template_instantiation` prompt
 - visual authoring: `theme_mode` for `create-visual-artifact` and
   `create-interactive-tool`, `theme` for `create-visual-deck`, and

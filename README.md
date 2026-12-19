@@ -18,9 +18,11 @@ also apply the bounded [read-only agent profiles](docs/agent-profiles.md).
 - Node.js 20 or newer
 - an Aurora account with an AuroraCloud-backed workspace
 - permission to create an MCP token for that workspace
-- a supported local MCP client: Claude Desktop, Claude Code, Codex, or another
-  client that can start a stdio server. Claude Desktop can also install the
-  `.mcpb` bundle from this repository instead of editing JSON.
+- a supported local MCP client: Claude Desktop, Claude Code, Codex, Cursor, VS
+  Code, or another client that can start a stdio server. Claude Desktop can also
+  install the `.mcpb` bundle from the
+  [latest GitHub Release](https://github.com/Ogard-Labs/aurora-mcp/releases/latest)
+  instead of editing JSON.
 
 Browser-only workspaces and Local folders workspaces are not AuroraCloud MCP
 destinations. By default the server does not read a browser tab or local
@@ -101,6 +103,8 @@ New client credentials require these environment variables:
 | `AURORA_API_TOKEN` | the one-time `aur_mcp_client_` credential |
 | `AURORA_OBSIDIAN_VAULT_ROOT` | optional absolute path authorizing read-only analysis of one Obsidian vault |
 | `AURORA_MCP_STATE_DIR` | optional private plan/journal directory outside that vault |
+| `AURORA_MCP_TOOLSETS` | optional comma-separated toolsets (`core`, `tasks`, `planning`, `knowledge`, `projects`, `databases`, `templates`, `obsidian`, `artifacts`, `meta`); unset enables all |
+| `AURORA_MCP_READ_ONLY` | optional `1` (or `true`) to hide and refuse all write tools; unset or `0` allows configured writes |
 
 Do not set `AURORA_WORKSPACE_ID` for a client credential. The server discovers
 only its owner-approved grants with `list_workspaces`; each data call then
@@ -112,11 +116,17 @@ MCP-token authentication only.
 
 ### Claude Desktop
 
-For one-click install, pack `aurora.mcpb` with `pnpm pack:mcpb` and install
-it from Claude Desktop **Settings → Extensions → Advanced settings → Install
+For one-click install, download
+[`aurora.mcpb`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb)
+(with checksum
+[`aurora.mcpb.sha256`](https://github.com/Ogard-Labs/aurora-mcp/releases/latest/download/aurora.mcpb.sha256))
+from the [latest GitHub Release](https://github.com/Ogard-Labs/aurora-mcp/releases/latest),
+or pack it locally from a checkout with `pnpm pack:mcpb`. Install `aurora.mcpb`
+from Claude Desktop **Settings → Extensions → Advanced settings → Install
 Extension…**. The extension asks for the AuroraCloud API URL and the MCP token
 (the token is stored in the OS keychain). Optional fields authorize one Obsidian
-vault and a private plan/journal directory.
+vault, set a private plan/journal directory, select `AURORA_MCP_TOOLSETS`, and
+enable `AURORA_MCP_READ_ONLY`.
 
 To configure it by hand, open Claude Desktop's developer settings and edit its
 MCP configuration. Add this server under `mcpServers`, preserving any servers
@@ -169,6 +179,14 @@ codex mcp add \
 ```
 
 Run `codex mcp get aurora` to inspect the saved entry.
+
+### Cursor and VS Code
+
+See [Setup guide — Cursor](docs/setup.md#cursor) and
+[Setup guide — VS Code](docs/setup.md#vs-code) for one-click install links,
+`mcp.json` snippets pinned to `@ogard-labs/aurora-mcp@0.4.0`, password-prompted
+VS Code token inputs, and optional `AURORA_MCP_TOOLSETS` /
+`AURORA_MCP_READ_ONLY` configuration.
 
 ### Other stdio clients
 
